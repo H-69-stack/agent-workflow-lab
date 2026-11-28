@@ -1,0 +1,303 @@
+# 工作流研究实验室 (Workflow Research Lab)
+
+一个**独立的**科研系统，用来研究"Agent 工作流应该长什么样、评测该做多保真"。
+它从智能排故系统（`../magent-main`）抽离出来，只读地用它的注册表、任务集和已训练分类器，
+产出的工作流可以直接导出成主系统 `POST /api/v1/workflows` 接受的 JSON。
+
+本轮实现范围是 **M（尺子）+ F（保真）** 两段脊柱；**S（空间）+ A（算法）** 留了明确接口，
+调用时返回 501 并说明形状，而不是假装已经做完。
+
+---
+
+## 1. 为什么会有这个系统
+
+原系统的评测结论不可用，原因不是模型不够好，而是**量具没验过**：
+
+- `diagnosis` 类任务 37/37 全部 `blocked`——诊断节点的模型硬门（`MODEL_REQUIRED`）把它挡在
+  step_3，于是所有诊断任务的成功率都是 0，看起来像"工作流全坏"，其实是量具没有读数。
+- 已有的 5 臂对比实验（`single / random / sct_mfws / aflow / aflow_llm`）每臂 n=1，
+  全部 `task_score_mean=0.75`、`label_coverage=0.0`——没有一条结论经得起读。
+- 想跑上千次候选评估就不能用主系统的执行器：`UnifiedWorkflowExecutor` 冷启动约 113 秒
+  （能力发现要遍历仓库、加载注册表）。优化器付不起这个钱。
+
+所以这里的顺序是 **先立尺子、再造空间、最后比算法**。M 段回答"量具还行不行"，F 段回答
+"便宜的量具还能不能信"，这两段不过，后面比任何算法都没有意义。
+
+---
+
+## 2. 核心发现（本系统已经跑出来的）
+
+37 个带 label 的 diagnosis 任务 × 6 档保真 = 222 次真实执行，17.5 秒：
+
+| 档 | 算子 | 成本 | label 准确率 | Spearman rho | flip | regress | CR | F 闸门 |
+|---|---|---|---|---|---|---|---|---|
+| F0 | `decimate_naive` | 0.25× | **0.297** | 0.629 | 0.784 | 0.595 | 0.738 | 不过 |
+| F1 | `decimate_antialias` | 0.30× | **0.459** | 0.430 | 0.649 | 0.459 | 0.677 | 不过 |
+| F2 | `skip_demodulation` | 0.45× | **0.432** | 0.489 | 0.595 | 0.459 | 0.146 | 不过 |
+| F3 | `coarsen_bands` | 0.70× | **0.541** | 0.510 | 0.432 | 0.351 | 0.115 | 不过 |
+| F4 | `time_window` | 0.25× | **0.838** | 0.937 | **0.000** | **0.000** | 0.015 | **过** |
+| F5 | `none`（参考） | 1.00× | **0.838** | 1.000 | 0.000 | 0.000 | 0.000 | 基线 |
+
+三条能写进论文的事实：
+
+1. **同等成本，选错削减轴要付 0.54 准确率。**
+   F0 和 F4 都花 0.25×，一个掉到 0.297、一个保持 0.838。差别不在"削多少"，在**削哪根轴**。
+
+2. **降采样跨越了 Hilbert 解调，这才是伤害的来源。**
+   抗混叠救不了它（F1 只有 0.459）：把 1–4 kHz 的共振载波带折叠进包络带之后，
+   解调跑的是一段载波已经消失的信号。这是"保真必须保序、且就近施加"的实测证据，
+   也**否证了"保真阶梯单调"这个默认假设**——F2（成本 0.45×）比 F3（成本 0.70×）
+   更便宜但更差，所以本系统把 `assumed_monotone` 显式设为 `False`。
+
+3. **F4 是免费午餐。**
+   只保留 1/4 时长、不改采样率：判定与全保真完全一致（flip=0、regress=0、准确率同为 0.838），
+   成本 0.25×。注意它在 utility 上与 F5 有 2/37 任务的微小差异——那不是 bug，
+   是合同检查（`spectrum_band_edge`）确实看到更短的记录，**正说明尺子是活的**；
+   所以"免费午餐"的判据是 label 判定一致，不是 utility 逐位相等。
+
+> 这些数字可以一条命令复现：`python demo/run_demo.py`（见第 6 节）。
+
+---
+
+## 3. 架构
+
+```
+workflow-research-lab/
+├── backend/lab/
+│   ├── config.py        路径与环境变量；主系统位置可覆盖（WRL_MAIN_SYSTEM）
+│   ├── contracts.py     回插契约与数据类（纯数据、无行为）
+│   ├── kernel.py        8 个真实能力（numpy/scipy 实现，无 LLM、确定性）
+│   ├── fidelity.py      6 个保真算子 + 阶梯 + rho/Kendall/flip/CR + F 闸门
+│   ├── classifiers.py   只读加载主系统已训练的分类器（量具，绝不重训）
+│   ├── evaluation.py    镜像主系统的四值判定 pass/fail/blocked/undetermined
+│   ├── registry.py      只读适配主系统注册表（44 技能双轨 + 169 工具 + 10 Agent）
+│   ├── taskset.py       只读加载 74 个任务（其中 37 个可评分）
+│   ├── candidates.py    确定性枚举候选空间（同输入必得同 candidate_id）
+│   ├── executor.py      拓扑序执行 + 逐节点 trace
+│   ├── store.py         SQLite 持久化（实验/候选/观测/事件/产物）
+│   ├── experiments.py   M 与 F 两个通道的编排；S/A 显式 501
+│   ├── export.py        导出成主系统工作流 JSON + 契约校验
+│   ├── app.py           FastAPI，26 条路由，含 SSE
+│   └── serve.py         启动入口
+├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图）
+├── backend/tests/       5 个检查脚本（python -m tests.run_all）
+├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
+└── docs/                设计与验证记录
+```
+
+### 为什么能力层要重实现而不是 import 主系统
+
+主系统执行器冷启动 113 秒，而优化器要上千次评估；mock 掉能力又会让数字失去意义。
+所以这里按主系统 `skills/<name>/schema.json` 的 I/O 契约**重实现**信号处理能力
+（真实的 numpy/scipy，不是 stub）。**无 LLM 是故意的**：本研究测的是工作流结构与评测保真，
+能力层必须确定性、免费、可复现，否则 LLM 噪声会污染被测量。
+
+### 为什么保真削减施加在"能力消费数据处"
+
+`equipment_data_query` 是唯一触碰波形、也是唯一施加 `FidelityContext` 的节点。
+F4 能成为免费午餐、F0 会毁掉谱线，这个差别只有在"数据在什么时刻被削减"这一层才存在。
+文档里那句话就是这里的核心设计：**where you reduce matters more than how much.**
+
+---
+
+## 4. 六个可视化
+
+| 视图 | 回答什么问题 |
+|---|---|
+| **保真阶梯** | 每档的 rho（柱）+ 逐任务翻转率（折线），带 F 闸门参考线与逐档明细表 |
+| **翻转矩阵** | 6×6 两两档位的 label 翻转率热力图。对角线必然 0；F4↔F5 全 0 是免费午餐的直接读法 |
+| **成本—准确率** | 散点，同成本两点之间的距离就是"选错削减轴"的代价 |
+| **逐任务 utility 分布** | 箱线。看分布而不是只看均值——均值会被合同检查抬高，会得出"降保真几乎无损"的错结论 |
+| **逐任务审计** | 任务 × 档位的判定矩阵，每一格是 `pass/fail/blocked`，可逐条追 |
+| **事件时间线** | 实验产生的事件类型分布，全部落库、刷新可重放 |
+| **DAG 交互图** | 候选工作流的节点图，节点按"能否回插"上色（绿=主系统有对等技能，黄=没有） |
+| **回插导出** | 导出件 JSON + issues 分级（error/warning/info）+ 能力映射 + 被丢弃的绑定 + 导入命令 |
+
+---
+
+## 5. 回插机制（最重要交付）
+
+用户要求"算法模型能很轻易地插回原系统"。做法不是让两套代码共享状态，而是**让导出件在主系统里
+真的能创建并发布**。
+
+### 5.1 三个问题分开报
+
+- **Translate**：把 lab 的图翻译成主系统 payload。节点引用必须从 `{{n1.signal}}` 改写成
+  `{{n1.validated_signal.signal}}`——主系统按节点声明的 `output_key` 取输出再走剩余路径，
+  不插入 `output_key` 的话导入后解析成 None、节点静默收到空。
+- **Resolve**：每个能力名过一遍主系统注册表。**必须在这里查**，因为主系统的 `create()` 不查
+  注册表、只有 `publish()` 才查（`_validate_runtime_dependencies`），错了要等用户点发布才炸。
+- **Report**：无法消除的语义漂移按 `error` / `warning` / `info` 报出来，不静默。
+
+### 5.2 两个导出 profile
+
+两套系统把同一物理过程拆得不一样，所以给两个选择而不是假装只有一种正确：
+
+- **`native`**：按主系统自己的能力粒度重组。lab 的 `envelope_spectrum_analysis` +
+  `fault_diagnosis` 两节点**融合**成一个 `svm_fault_diagnosis`（因为主系统把包络特征 + SVM 分类
+  放在同一个能力里）。可执行性最好，但会丢掉两步之间的保真注入点——这一点写在
+  `evidence.fusions` 里，不隐瞒。
+- **`structural`**：尽量保持被测图的边与节点语义，主系统没有对等技能的能力会被剔除并记入
+  `unmapped`。诚实的不完整。
+
+### 5.3 实测结论
+
+- 导出件在**主系统真实 `create()` + `publish()` 全通过**（7 节点候选，同时触发融合与剔除）。
+  验证时把主系统的 `_WORKFLOW_DIR` 重定向到临时目录，不往真实 `config/workflows/` 写 draft。
+- 负向对照 9 个用例（未知技能 / 未知 Agent / 非法 ID / 重复节点 / 缺字段 / 非法 risk / 非法
+  失败策略 / 成环 / 悬空依赖）**9/9 全部被本系统的 validator 捕获**，且主系统同样拒绝——
+  说明校验器不是永远说 OK。
+- 导出件的 `status` **永远是 `draft`**：实验产物不该能自己发布，发布必须人工确认。
+
+### 5.4 导入到主系统
+
+```bash
+curl -X POST http://127.0.0.1:5000/api/v1/workflows \
+  -H "Content-Type: application/json" \
+  -d @workspace/exports/<artifact>.json
+
+curl -X POST http://127.0.0.1:5000/api/v1/workflows/<workflow_id>/publish
+```
+
+第一条只创建（主系统强制 draft），第二条才校验 Agent/Skill/Tool 是否真实存在。
+导出报告里的 `warning` 不阻断发布，是"被告知的漂移"。
+
+---
+
+## 6. 怎么跑起来
+
+```bash
+# 依赖（本机 Python 3.11 已装好 fastapi / uvicorn / numpy / scipy / joblib / pyyaml）
+pip install -r requirements.txt
+
+# 一条命令看结论（不需要起服务）
+cd backend && python -m lab.serve          # 另开一个窗口前，也可以只跑 demo
+python demo/run_demo.py                    # 全量 37 任务；--limit 8 用于快速冒烟
+
+# 全部检查（5 个脚本，各自独立进程）
+cd backend
+python -m tests.run_all
+
+# 后端
+cd backend
+python -m lab.serve --port 8100            # http://127.0.0.1:8100/docs
+
+# 前端
+cd frontend
+npm install
+npm run dev                                # http://localhost:5273
+```
+
+> Windows 上控制台默认 GBK，demo 的中文标题会乱码：先 `$env:PYTHONIOENCODING="utf-8"`。
+>
+> 前端用 hash 路由（`/#/experiments`），因为构建产物是静态文件、没有 rewrite 规则，
+> 这样刷新 `/experiments/<id>` 不会 404。
+>
+> vite 只监听 `localhost`，`127.0.0.1:5273` 可能连不上——用 `localhost:5273`。
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WRL_WORKSPACE` | `<repo>/workspace` | 运行时状态（SQLite、导出件、缓存） |
+| `WRL_MAIN_SYSTEM` | `<repo>/../magent-main` | 主系统位置，只读 |
+| `WRL_TASKSET` | `<main>/research/exp/taskset_v1_prepared.json` | 任务集 |
+| `WRL_CLASSIFIERS` | `<main>/workspace/research/benchmark/eval_classifiers` | 量具 |
+
+---
+
+## 7. 数据与量具
+
+- **任务集**：74 条，其中 **37 条可评分**（`diagnosis` 类，带 `label` 检查）；
+  另外 37 条是 `spectrum` 类，故意没有 label 检查——把它们混进分母会虚增覆盖率，
+  代码里 `TaskSet.labelled()` 只取带 label 检查的那些。
+- **分布**：cwru 22 / hust 28 / pu 24。
+- **量具**：主系统已训练的三个 held-out 分类器（按录音切分，评测录音从不进入训练）
+
+  | 数据集 | 类别 | held-out 准确率 | macro-F1 |
+  |---|---|---|---|
+  | cwru | ball / inner_race / outer_race | 0.871 | 0.851 |
+  | pu | healthy / inner_race / outer_race / real_damage | 0.816 | 0.815 |
+  | hust | ball / combination / healthy / inner_race / outer_race | **0.565** | **0.465** |
+
+  **hust 明显弱**，所以任何按数据集拆开的结论都必须带这条 caveat；本系统不会掩盖它。
+
+- **候选空间**：每个任务 32 个候选（24 个能到达 `label`，8 个不能）。枚举是**确定性**的：
+  同一任务必得同一 `candidate_id`，这是可复现性的前提。
+
+---
+
+## 8. 四值判定与"为什么 utility 不能单独看"
+
+判定词汇表是 `pass` / `fail` / `blocked` / `undetermined`：
+
+- `blocked` 是"上游失败、产物从未产生"，不能算答错——把"工作流坏了"和"工作流答错了"
+  混为一谈，会让所有指标失去意义。
+- 降保真时 `fs_recorded`、`spectrum_band_edge` **本来就该 fail**（采样率真的变了、频带真的截断了）。
+  把它们混进 `raw_utility` 会把"我们故意喂了差数据"报成"这个工作流变差了"。
+  所以**保真通道必须读 label 通道**（`evaluation.label_outcome()`），这是 F 段的立身之本。
+
+---
+
+## 9. 已验证 / 未实现
+
+**已验证**
+
+仓库自带 5 个检查脚本，一条命令全跑（`cd backend && python -m tests.run_all`）：
+
+| 脚本 | 回答的问题 |
+|---|---|
+| `tests/check_ladder.py` | 装配后的管线能否复现独立探针的六档数字 |
+| `tests/check_export.py` | 真实候选能否翻译成合法的导出件（并让损失可见） |
+| `tests/check_import.py` | **主系统自己**是否接受它 —— `create()` 与 `publish()` |
+| `tests/check_negative.py` | 校验器是否真的说得出"不行"（9 个被改坏的载荷） |
+| `tests/check_api.py` | HTTP 接口是否按浏览器的方式工作（含三种拒绝路径） |
+
+结论：
+
+- 222 次真实执行产出与独立探针脚本几乎一致的数字（两套独立代码、同结论）。
+- `npm run build` 通过（`vue-tsc -b && vite build`，636 modules）。
+- 前后端实际起服务，8 个页面/标签页截图验证，**console error 为 0**。
+- 真实 fidelity 实验 + SSE 逐帧流验证。
+- 导出件在主系统真实 `create()` + `publish()` 通过；9/9 负向用例被拦截。
+- 参考档缺失时实验直接 `RuntimeError`、API 返回 400——没有基线的阶梯不该静默跑完。
+
+**未实现（有明确理由，不是遗漏）**
+
+- **S（空间）与 A（算法）通道**：`POST /api/experiments/search` 返回 501，并说明接口形状
+  `f(候选空间, 保真阶梯, 预算) -> (选中候选, 观测, 决策序列)`。`candidates.mutate()` 已提供
+  三种结构邻居（删节点 / 插 `spectral_peak_pick` / 改接 FFT 直连诊断），是给下一步留的接口。
+- **LLM 变异**：本轮测的是结构与保真，能力层刻意无 LLM。
+- **多保真联合分析**：现在一次实验扫一条阶梯，尚未做"不同候选 × 不同保真"的联合表。
+- **分类器重训**：量具就是量具，重训会让历史实验不可比。
+
+---
+
+## 10. 已知限制
+
+- **样本量影响 rho**：n=12 与 n=37 的 rho 方向一致但绝对值差别明显（例如 F0 的 rho 从 0.239
+  变到 0.629）。写论文请用全量 37，不要用冒烟实验的数字。
+- **hust 分类器只有 0.565 准确率**，它会同时压低参考档与降保真档的绝对准确率。结论应主要
+  基于 cwru + pu，或明确分数据集报告。
+- **`bearing_characteristic_frequencies` 与 `spectral_peak_pick` 在主系统没有 skill 对偶**
+  （前者是 `core/phm_methods/diagnosis.py` 里的 method，后者根本不存在）。
+  导出时它们被剔除并记入 `unmapped`——这是诚实的做法，不是 bug。
+- **日志**：主系统曾经出现过单个 JSONL 涨到 18 GB 的问题。本系统的事件全部进 SQLite 行，
+  没有 append-only 大文件，但**尚未实现事件表的自动清理**。
+- `ExperimentDetail` 的构建产物 1.1 MB（echarts 全量引入），有 chunk 大小警告，无功能影响。
+
+---
+
+## 11. 与主系统的耦合面（只读）
+
+| 面 | 路径 | 用途 |
+|---|---|---|
+| 技能注册表 | `skills/*/skill_manifest.yaml`（22 legacy）+ `skills/*/manifest.yaml`（22 v2） | 导出时校验技能名 |
+| 工具注册表 | `config/tools/*.yaml`（137）+ `tools/imported_phm/*/manifest.yaml`（32） | 导出时校验工具名 |
+| Agent profile | `config/agents/*.yaml`（10） | 导出时校验 Agent 名 |
+| 工作流模板 | `config/workflows/*.yaml`（4） | 参考 `_api_to_payload` 的字段形状 |
+| 任务集 | `research/exp/taskset_v1_prepared.json` | 74 个任务 |
+| 量具 | `workspace/research/benchmark/eval_classifiers/*.joblib` | 三个 held-out 分类器 |
+
+**不 import 主系统任何业务代码**（验证脚本除外，且那段只在临时目录里操作）。
+主系统路径不存在时，本系统仍能启动，只是导出校验与量具会报不可用。

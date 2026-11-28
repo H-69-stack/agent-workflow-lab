@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Runtime state — every experiment writes rows here, so it is machine state, not source.
+workspace/
+backend/workspace/
+_tmp_ws/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local scratch
+_tmp_*
+*.log

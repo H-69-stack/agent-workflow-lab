@@ -1,0 +1,242 @@
+/**
+ * Typed-ish API client.
+ *
+ * Every call goes through `request`, so error handling is in one place: the server returns
+ * `{detail}` for refusals, and those are shown to the user verbatim.  A refusal is usually
+ * *information* here (e.g. "you must include the reference rung"), not a crash, so it must
+ * never be swallowed into a generic "failed".
+ */
+
+export interface LabStatus {
+  lab_root: string
+  workspace: string
+  main_system: { path: string; exists: boolean; skills: boolean; agents: boolean; workflows: boolean }
+  taskset: Record<string, any>
+  classifiers: Record<string, any>
+  fidelity_ladder: LadderRung[]
+  registry: Record<string, any>
+}
+
+export interface LadderRung {
+  level_id: string
+  name: string
+  rank: number
+  operator: string
+  data_fraction: number
+  estimated_cost: number
+  relative_cost: number
+  description: string
+  parameters: Record<string, any>
+  assumed_monotone: boolean
+}
+
+export interface TaskRow {
+  task_id: string
+  kind: string
+  dataset: string
+  label: string | null
+  query: string
+  checks: string[]
+  fs_hz: number | null
+}
+
+export interface GraphNodeDTO {
+  node_id: string
+  agent: string
+  skill: string
+  tools: string[]
+  depends_on: string[]
+  inputs: Record<string, any>
+  output_key: string
+  risk_level: string
+  on_failure: string
+  task_name?: string
+}
+
+export interface CandidateDTO {
+  candidate_id: string
+  task_id: string
+  strategy: string
+  reason: string
+  status: string
+  depth: number
+  component_ids: string[]
+  fingerprint: string
+  graph: { nodes: GraphNodeDTO[] }
+}
+
+export interface ExperimentRow {
+  experiment_id: string
+  name: string
+  kind: string
+  status: string
+  created_at: string
+  updated_at: string
+  config: Record<string, any>
+  summary: Record<string, any> | null
+  error: string | null
+}
+
+export interface RungReport {
+  level_id: string
+  name: string
+  operator: string
+  rank: number
+  estimated_cost: number
+  data_fraction: number
+  description: string
+  is_reference: boolean
+  n: number
+  accuracy: number | null
+  reference_accuracy: number | null
+  spearman: number | null
+  kendall: number | null
+  flip_rate: number | null
+  regression_rate: number | null
+  calibration_ratio: number | null
+  /** ``fidelity.verdict`` output: the F-channel gate, with its own thresholds. */
+  verdict?: { usable_as_proxy: boolean; reasons: string[] }
+}
+
+export interface FidelityTable {
+  experiment_id: string
+  level_id_order: string[]
+  rungs: RungReport[]
+  flip_matrix: { levels: string[]; matrix: (number | null)[][] } | null
+  task_outcomes: Record<string, Record<string, string | null>>
+  reference_level: string
+}
+
+export interface ExportReportDTO {
+  profile: string
+  publishable: boolean
+  counts: { error: number; warning: number; info: number }
+  issues: { severity: string; code: string; message: string; node_id: string }[]
+  mapped: { node_id: string; lab_capability: string; main_skill: string; main_agent: string; note: string }[]
+  unmapped: { node_id: string; capability: string; reason: string }[]
+  fusions: { fused_node_id: string; absorbed: string[]; capability: string; reason: string; fidelity_note: string }[]
+  dropped_bindings: { node_id: string; input: string; reference: string }[]
+}
+
+export interface ArtifactDTO {
+  artifact_id: string
+  created_at: string
+  workflow: Record<string, any>
+  evidence: Record<string, any>
+  provenance: Record<string, any>
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+  })
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const body = await response.json()
+      if (body?.detail) {
+        detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+      }
+    } catch {
+      /* a non-JSON error body leaves the status line as the message */
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as T
+}
+
+export const api = {
+  status: () => request<LabStatus>('/api/status'),
+  catalog: () => request<Record<string, any>>('/api/catalog'),
+
+  taskset: (params: { kind?: string; dataset?: string } = {}) => {
+    const q = new URLSearchParams()
+    if (params.kind) q.set('kind', params.kind)
+    if (params.dataset) q.set('dataset', params.dataset)
+    const suffix = q.toString() ? `?${q}` : ''
+    return request<{ describe: Record<string, any>; tasks: TaskRow[] }>(`/api/taskset${suffix}`)
+  },
+  task: (taskId: string) => request<Record<string, any>>(`/api/tasks/${encodeURIComponent(taskId)}`),
+
+  candidates: (taskId: string, limit = 40) =>
+    request<{ task_id: string; stats: Record<string, any>; candidates: CandidateDTO[] }>(
+      `/api/candidates?task_id=${encodeURIComponent(taskId)}&limit=${limit}`,
+    ),
+
+  startInstrument: (body: Record<string, any>) =>
+    request<{ experiment_id: string; status: string }>('/api/experiments/instrument', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  startFidelity: (body: Record<string, any>) =>
+    request<{ experiment_id: string; status: string }>('/api/experiments/fidelity', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  experiments: (limit = 50) => request<{ experiments: ExperimentRow[] }>(`/api/experiments?limit=${limit}`),
+  experiment: (id: string) => request<ExperimentRow>(`/api/experiments/${id}`),
+  observations: (id: string) =>
+    request<{ count: number; observations: Record<string, any>[] }>(`/api/experiments/${id}/observations`),
+  events: (id: string, after = 0) =>
+    request<{ events: { seq: number; type: string; payload: any; created_at: string }[] }>(
+      `/api/experiments/${id}/events?after=${after}`,
+    ),
+  fidelity: (id: string) => request<FidelityTable>(`/api/experiments/${id}/fidelity`),
+  instrument: (id: string) => request<Record<string, any>>(`/api/experiments/${id}/instrument`),
+
+  exportCandidate: (body: Record<string, any>) =>
+    request<{ artifact: ArtifactDTO; report: ExportReportDTO }>('/api/export', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  artifacts: (limit = 100) => request<{ artifacts: ArtifactDTO[] }>(`/api/artifacts?limit=${limit}`),
+  artifact: (id: string) => request<ArtifactDTO>(`/api/artifacts/${id}`),
+  deleteArtifact: (id: string) =>
+    request<{ deleted: string }>(`/api/artifacts/${id}`, { method: 'DELETE' }),
+}
+
+/**
+ * Follow an experiment's event stream.
+ *
+ * Returns a disposer.  ``onEvent`` receives every event from ``after`` onward, replayed
+ * from the database, so a page opened late still sees the whole run rather than whatever
+ * happened to arrive while it was listening.
+ */
+export function streamEvents(
+  experimentId: string,
+  onEvent: (event: { seq: number; type: string; payload: any }) => void,
+  onDone?: (status: string) => void,
+  after = 0,
+): () => void {
+  const source = new EventSource(`/api/experiments/${experimentId}/stream?after=${after}`)
+  source.onmessage = (message) => {
+    try {
+      onEvent(JSON.parse(message.data))
+    } catch {
+      /* a partial frame is not worth surfacing; the next event supersedes it */
+    }
+  }
+  source.addEventListener('done', (event) => {
+    try {
+      onDone?.(JSON.parse((event as MessageEvent).data).status)
+    } finally {
+      source.close()
+    }
+  })
+  source.onerror = () => {
+    // EventSource retries on its own; closing here would silently stop progress updates
+    // on a transient network blip, so leave it to reconnect.
+  }
+  return () => source.close()
+}
