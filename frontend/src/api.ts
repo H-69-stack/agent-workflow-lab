@@ -109,6 +109,123 @@ export interface FidelityTable {
   reference_level: string
 }
 
+export interface SearchRoundRow {
+  round_index: number
+  candidate_id: string
+  level_id: string
+  acquisition: number
+  posterior_mean: number
+  posterior_std: number
+  predicted_cost: number
+  reason: string
+  arm: string
+  label_outcome: string | null
+  correct: boolean | null
+  rung_reliability: number
+  actual_cost: number
+  spent_after: number
+  wall_seconds: number
+  failed_node: string | null
+}
+
+export interface SearchScore {
+  selected_confirmed: boolean
+  selected_correct: boolean | null
+  any_correct_at_reference: boolean
+  /** Budget burned before the first verifiable success; null = never found one. */
+  first_correct_cost: number | null
+  first_correct_round: number | null
+  cost: number
+  rounds: number
+  cost_per_correct_round: number | null
+}
+
+export interface SearchResult {
+  arm: string
+  task_id: string
+  budget: number
+  spent: number
+  calibration_cost: number
+  stop_reason: string
+  rounds: SearchRoundRow[]
+  posteriors: {
+    candidate_id: string
+    mean: number
+    std: number
+    observation_count: number
+    direct_observation: number
+    transferred_component_count: number
+    lower_bound: number
+    upper_bound: number
+  }[]
+  selected_candidate_id: string | null
+  selected_confirmed: boolean
+  confirmation: Record<string, any> | null
+  eliminated_candidates: { candidate_id: string; reason: string }[]
+  component_credits: { component: string; document_frequency: number; credit: number; is_prefix: boolean }[]
+  rung_profile: Record<string, any>
+  space: Record<string, any>
+  overlap: number
+  observations: number
+  seed: number
+  exploration: number
+  credit_mode: string
+  score: SearchScore
+  learning_curve: LearningPoint[]
+}
+
+export interface SearchSummary {
+  mode: string
+  arms: string[]
+  tasks: string[]
+  budget: number
+  calibration_cost: Record<string, number>
+  results: SearchResult[]
+  comparison?: {
+    metric: string
+    note: string
+    by_arm: {
+      arm: string
+      n: number
+      hit_rate: number
+      mean_cost_to_first_correct: number | null
+      mean_cost: number | null
+      total_cost: number
+      correct_rate: number
+      confirmed_rate: number
+      mean_rounds: number
+    }[]
+    paired_vs_anchored: {
+      arm: string
+      n: number
+      mean_delta: number | null
+      ci95: [number, number] | null
+    }[]
+  }
+  wall_seconds?: number
+}
+
+export interface LearningPoint {
+  round: number
+  spent: number
+  best_mean: number | null
+  found: boolean
+  correct: boolean | null
+}
+
+export interface SearchRoundsPayload {
+  task_id: string
+  arm: string
+  rounds: SearchRoundRow[]
+  learning_curve: LearningPoint[]
+  selected_candidate_id: string | null
+  confirmation: Record<string, any> | null
+  score: SearchScore
+  stop_reason: string
+  spent: number
+  budget: number
+}
+
 export interface LLMStatus {
   configured: boolean
   base_url: string
@@ -237,6 +354,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  startSearch: (body: Record<string, any>) =>
+    request<{ experiment_id: string; status: string }>('/api/experiments/search', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   experiments: (limit = 50) => request<{ experiments: ExperimentRow[] }>(`/api/experiments?limit=${limit}`),
   experiment: (id: string) => request<ExperimentRow>(`/api/experiments/${id}`),
@@ -247,6 +369,15 @@ export const api = {
       `/api/experiments/${id}/events?after=${after}`,
     ),
   fidelity: (id: string) => request<FidelityTable>(`/api/experiments/${id}/fidelity`),
+  search: (id: string) =>
+    request<SearchSummary & { experiment_id: string; observation_count: number }>(
+      `/api/experiments/${id}/search`,
+    ),
+  /** One (task, arm) run's per-round decisions plus its learning curve. */
+  searchRounds: (id: string, taskId: string, arm: string) =>
+    request<SearchRoundsPayload>(
+      `/api/experiments/${id}/search/rounds?task_id=${encodeURIComponent(taskId)}&arm=${encodeURIComponent(arm)}`,
+    ),
   instrument: (id: string) => request<Record<string, any>>(`/api/experiments/${id}/instrument`),
 
   exportCandidate: (body: Record<string, any>) =>

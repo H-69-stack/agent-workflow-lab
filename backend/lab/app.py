@@ -32,6 +32,7 @@ from . import export as export_mod
 from . import fidelity, registry, security, taskset
 from . import llm as llm_mod
 from . import llm_mutation as llm_mutation_mod
+from . import selector as selector_mod
 from .config import settings
 from .store import Store
 
@@ -404,6 +405,30 @@ class FidelityRequest(BaseModel):
     level_ids: Optional[List[str]] = None
 
 
+class SearchRequest(BaseModel):
+    name: str = Field(default="search")
+    #: One task, or (when omitted) a slice of the labelled set.  Single-task is the roadmap's
+    #: first stage; the multi-task path exists because a per-task cost table needs n>1.
+    task_id: Optional[str] = None
+    #: An explicit task list.  The publishable comparison runs on the tasks whose search space is
+    #: non-flat, which is not "the first N labelled tasks", so naming them has to be possible.
+    task_ids: Optional[List[str]] = None
+    task_limit: Optional[int] = Field(default=None, ge=1, le=400)
+    dataset: Optional[str] = None
+    algorithm: str = Field(default="anchored_sct")
+    #: The budget is the envelope for *search* rounds only; calibration is measured once per
+    #: task and reported separately (``calibration_cost``).  60 with up to 400 rounds is the
+    #: default because at 30/20 the round cap bound first on every task and all four arms
+    #: stopped at exactly the same spend — a table of four identical costs compares nothing.
+    budget: float = Field(default=60.0, gt=0, le=2000)
+    max_rounds: int = Field(default=400, ge=1, le=2000)
+    seed: int = 41
+    max_candidates: int = Field(default=40, ge=8, le=200)
+    exploration: float = Field(default=1.0, ge=0.0, le=5.0)
+    compare_arms: bool = False
+    confirm_at_reference: bool = True
+
+
 def _run_experiment(kind: str, name: str, target, config: Dict[str, Any]) -> Dict[str, Any]:
     experiment_id = _store.create_experiment(name=name, kind=kind, config=config)
     runner = exp_mod.ExperimentRunner(_store, experiment_id)
@@ -463,16 +488,45 @@ def create_fidelity_experiment(req: FidelityRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/experiments/search")
-def create_search_experiment() -> Dict[str, Any]:
-    # Refused explicitly rather than faked.  An endpoint that returned a plausible-looking
-    # result would be worse than one that says the channel is not built.
-    raise HTTPException(
-        status_code=501,
-        detail=(
-            "S/A（搜索与信用分配）通道尚未实现：本轮范围是 M+F。"
-            "接口形状已定：f(候选空间, 保真阶梯, 预算) -> (选中候选, 观测, 决策序列)。"
-        ),
-    )
+def create_search_experiment(req: SearchRequest) -> Dict[str, Any]:
+    ts = _load_taskset()
+    if req.dataset and req.dataset not in ts.datasets():
+        raise HTTPException(status_code=400, detail=f"unknown dataset {req.dataset}")
+    wanted: List[str] = list(req.task_ids or ([] if not req.task_id else [req.task_id]))
+    for name in wanted:
+        if name not in ts.by_id():
+            raise HTTPException(status_code=404, detail=f"unknown task {name}")
+        checks = (ts.by_id()[name].get("expected") or {}).get("checks") or []
+        if not any(c.get("kind") == "label" for c in checks):
+            # A task with no label check cannot say whether a search found a good workflow,
+            # so accepting it would produce a run whose "score" is structurally meaningless.
+            raise HTTPException(
+                status_code=400,
+                detail=f"task {name} carries no label check; the S/A channel scores on the label channel",
+            )
+    if req.algorithm not in selector_mod.ARMS:
+        raise HTTPException(
+            status_code=400, detail=f"unknown algorithm {req.algorithm!r}; known {list(selector_mod.ARMS)}"
+        )
+
+    def target(runner):
+        return exp_mod.run_search_experiment(
+            runner,
+            task_id=req.task_id,
+            algorithm=req.algorithm,
+            budget=req.budget,
+            max_rounds=req.max_rounds,
+            seed=req.seed,
+            task_limit=req.task_limit,
+            task_ids=req.task_ids,
+            dataset=req.dataset,
+            max_candidates=req.max_candidates,
+            exploration=req.exploration,
+            compare_arms=req.compare_arms,
+            confirm_at_reference=req.confirm_at_reference,
+        )
+
+    return _run_experiment("search", req.name, target, req.model_dump())
 
 
 @app.get("/api/experiments")
@@ -589,6 +643,67 @@ def get_fidelity_table(experiment_id: str) -> Dict[str, Any]:
         "task_outcomes": tasks,
         "reference_level": summary.get("reference_level"),
     }
+
+
+@app.get("/api/experiments/{experiment_id}/search")
+def get_search_report(experiment_id: str) -> Dict[str, Any]:
+    """The S/A run: per-arm aggregates, posteriors, credits and the comparison table.
+
+    Read from the stored summary rather than recomputed.  A search run is expensive (17 tasks
+    x 4 arms took ~12 minutes), so the answer to "what did it decide" must be the same bytes
+    the run itself wrote — recomputing on read would let the UI disagree with the record.
+
+    Per-round rows are **not** included here: a 17-task four-arm run carries ~11k rounds, and
+    shipping them all would make the page unusable and the payload tens of megabytes.  They are
+    served per (task, arm) by ``/search/rounds``.
+    """
+    experiment = _require_experiment(experiment_id)
+    if experiment.get("kind") != "search":
+        raise HTTPException(status_code=400, detail=f"experiment {experiment_id} is not a search experiment")
+    summary = dict(experiment.get("summary") or {})
+    results = []
+    for result in summary.get("results") or []:
+        trimmed = {k: v for k, v in result.items() if k not in ("rounds", "learning_curve")}
+        trimmed["round_count"] = len(result.get("rounds") or [])
+        results.append(trimmed)
+    summary["results"] = results
+    return {
+        **summary,
+        "experiment_id": experiment_id,
+        "observation_count": _store.list_observations(experiment_id).__len__(),
+        "candidates": _store.list_candidates(experiment_id),
+    }
+
+
+@app.get("/api/experiments/{experiment_id}/search/rounds")
+def get_search_rounds(experiment_id: str, task_id: str, arm: str) -> Dict[str, Any]:
+    """One (task, arm) run's per-round decisions, with the learning curve.
+
+    Served separately from the report so the page loads instantly and only fetches the detail
+    for the arm the reader is actually looking at.
+    """
+    from lab.selector import _learning_curve, reference_level
+
+    experiment = _require_experiment(experiment_id)
+    if experiment.get("kind") != "search":
+        raise HTTPException(status_code=400, detail=f"experiment {experiment_id} is not a search experiment")
+    for result in (experiment.get("summary") or {}).get("results") or []:
+        if result.get("task_id") == task_id and result.get("arm") == arm:
+            rounds = result.get("rounds") or []
+            return {
+                "task_id": task_id,
+                "arm": arm,
+                "rounds": rounds,
+                "learning_curve": result.get("learning_curve")
+                or _learning_curve(rounds, ref_id=reference_level().level_id),
+                "selected_candidate_id": result.get("selected_candidate_id"),
+                "confirmation": result.get("confirmation"),
+                "score": result.get("score"),
+                "stop_reason": result.get("stop_reason"),
+                "spent": result.get("spent"),
+                "budget": result.get("budget"),
+            }
+    raise HTTPException(status_code=404, detail=f"no run for task {task_id!r} arm {arm!r} in {experiment_id}")
 
 
 @app.get("/api/experiments/{experiment_id}/instrument")

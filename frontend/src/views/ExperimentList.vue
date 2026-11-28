@@ -13,7 +13,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, ApiError, streamEvents, type ExperimentRow, type LadderRung } from '../api'
+import { api, ApiError, streamEvents, type ExperimentRow, type LadderRung, type TaskRow } from '../api'
 
 const router = useRouter()
 
@@ -24,7 +24,7 @@ const labelledCount = ref(0)
 const loading = ref(true)
 const failure = ref('')
 
-const kind = ref<'instrument' | 'fidelity'>('fidelity')
+const kind = ref<'instrument' | 'fidelity' | 'search'>('fidelity')
 const name = ref('')
 const taskLimit = ref(12)
 const dataset = ref('')
@@ -34,6 +34,25 @@ const starting = ref(false)
 const startError = ref('')
 const activeId = ref('')
 const progress = ref<{ done: number; total: number; note: string } | null>(null)
+
+// Search (S/A) settings.  The defaults are the published configuration: at budget 30 /
+// max_rounds 20 the round cap binds first on every task and all four arms stop at exactly the
+// same spend, which produces a table of four identical costs — that compares nothing.
+const algorithm = ref('anchored_sct')
+const budget = ref(60)
+const maxRounds = ref(400)
+const compareArms = ref(true)
+const maxCandidates = ref(64)
+/** Empty = run the first N labelled tasks; filling it pins the run to one task. */
+const searchTask = ref('')
+const labelledTasks = ref<TaskRow[]>([])
+
+const ARMS = [
+  { key: 'anchored_sct', label: 'Anchored-SCT', hint: '锚定信用 + 结构转移' },
+  { key: 'sct_mfws', label: 'SCT-MFWS', hint: '均匀信用（去锚定消融）' },
+  { key: 'hyperband', label: 'Hyperband', hint: '逐层淘汰' },
+  { key: 'independent_ucb', label: 'Independent-UCB', hint: '无转移（去结构消融）' },
+]
 
 const referenceLevel = computed(() => ladder.value.find((r) => r.operator === 'none')?.level_id ?? '')
 
@@ -49,6 +68,10 @@ const load = async () => {
     analysisPath.value = (catalog.analysis_paths?.[0]?.key as string) ?? 'fft_envelope'
     experiments.value = rows.experiments
     if (!name.value) name.value = kind.value === 'fidelity' ? 'fidelity-run' : 'instrument-run'
+    // Search runs score on the label channel, so only tasks that carry a label check are
+    // offered.  Showing the whole 74 would let the user pick one the server must refuse.
+    const all = await api.taskset()
+    labelledTasks.value = all.tasks.filter((task) => task.checks.includes('label'))
   } catch (error) {
     failure.value = (error as Error).message
   } finally {
@@ -70,15 +93,32 @@ const start = async () => {
   startError.value = ''
   progress.value = null
   try {
-    const body = {
-      name: name.value || `${kind.value}-run`,
-      task_limit: taskLimit.value,
-      dataset: dataset.value || null,
-      analysis_path: analysisPath.value,
-      ...(kind.value === 'fidelity' ? { level_ids: selectedLevels.value } : {}),
-    }
+    const body =
+      kind.value === 'search'
+        ? {
+            name: name.value || 'search-run',
+            task_id: searchTask.value || null,
+            task_limit: searchTask.value ? null : taskLimit.value,
+            dataset: dataset.value || null,
+            algorithm: algorithm.value,
+            budget: budget.value,
+            max_rounds: maxRounds.value,
+            max_candidates: maxCandidates.value,
+            compare_arms: compareArms.value,
+          }
+        : {
+            name: name.value || `${kind.value}-run`,
+            task_limit: taskLimit.value,
+            dataset: dataset.value || null,
+            analysis_path: analysisPath.value,
+            ...(kind.value === 'fidelity' ? { level_ids: selectedLevels.value } : {}),
+          }
     const result =
-      kind.value === 'fidelity' ? await api.startFidelity(body) : await api.startInstrument(body)
+      kind.value === 'fidelity'
+        ? await api.startFidelity(body)
+        : kind.value === 'instrument'
+          ? await api.startInstrument(body)
+          : await api.startSearch(body)
     activeId.value = result.experiment_id
 
     // Follow the run so the bench shows it moving instead of a spinner.  The stream is
@@ -91,13 +131,18 @@ const start = async () => {
         if (event.type === 'fidelity.plan' || event.type === 'instrument.plan') {
           total = Number(event.payload?.total ?? event.payload?.tasks ?? 0)
         }
-        if (event.type === 'task.completed') {
+        if (event.type === 'search.plan') {
+          total = Number(event.payload?.space?.size ?? 0)
+        }
+        if (event.type === 'task.completed' || event.type === 'search.round_finished') {
           completed += 1
         }
         progress.value = {
           done: completed,
           total,
-          note: `${event.type}${event.payload?.level_id ? ` · ${event.payload.level_id}` : ''}`,
+          note: `${event.type}${event.payload?.level_id ? ` · ${event.payload.level_id}` : ''}${
+            event.payload?.arm ? ` · ${event.payload.arm}` : ''
+          }`,
         }
       },
       (status) => {
@@ -160,12 +205,70 @@ button.rung-fixed:disabled {
         <button :class="{ primary: kind === 'fidelity' }" @click="kind = 'fidelity'">
           F · 保真阶梯
         </button>
+        <button :class="{ primary: kind === 'search' }" @click="kind = 'search'">
+          S/A · 工作流搜索
+        </button>
         <span class="spacer"></span>
         <span class="note">
           {{ kind === 'instrument'
             ? '所有任务跑同一候选（全保真），报告覆盖率与准确率——看 blocked 是否吞掉了整个运行'
-            : '逐档 × 逐任务真实执行，报告每档的 ρ / flip / CR 与两两翻转矩阵' }}
+            : kind === 'fidelity'
+              ? '逐档 × 逐任务真实执行，报告每档的 ρ / flip / CR 与两两翻转矩阵'
+              : '在候选空间上花预算搜索，比较四个算法“第一次拿到可验证正确结论前烧掉多少预算”' }}
         </span>
+      </div>
+
+      <div v-if="kind === 'search'" class="row" style="margin-bottom: 12px; align-items: flex-end">
+        <label class="field">
+          单任务（留空=前 N 个）
+          <select v-model="searchTask" style="width: 250px">
+            <option value="">— 用任务数上限 —</option>
+            <option v-for="task in labelledTasks" :key="task.task_id" :value="task.task_id">
+              {{ task.task_id }}
+            </option>
+          </select>
+        </label>
+        <label class="field">
+          预算
+          <input v-model.number="budget" type="number" min="1" max="2000" style="width: 84px" />
+        </label>
+        <label class="field">
+          轮数上限
+          <input v-model.number="maxRounds" type="number" min="1" max="2000" style="width: 84px" />
+        </label>
+        <label class="field">
+          候选上限
+          <input v-model.number="maxCandidates" type="number" min="8" max="200" style="width: 84px" />
+        </label>
+        <label class="field">
+          <span>
+            <input v-model="compareArms" type="checkbox" style="width: auto" />
+            四臂对比
+          </span>
+        </label>
+      </div>
+
+      <div v-if="kind === 'search'" style="margin-bottom: 12px">
+        <div class="note" style="margin-bottom: 6px">
+          算法{{ compareArms ? '（四臂对比时全部跑，此处选择被忽略）' : '' }}
+        </div>
+        <div class="row">
+          <button
+            v-for="arm in ARMS"
+            :key="arm.key"
+            :class="{ primary: algorithm === arm.key }"
+            :disabled="compareArms"
+            :title="arm.hint"
+            @click="algorithm = arm.key"
+          >
+            {{ arm.label }}
+          </button>
+        </div>
+        <div class="note" style="margin-top: 8px">
+          预算只计<em>搜索轮次</em>；标定成本每任务只测一次并单独报告。
+          默认 60 / 400 是实测出来的：30 / 20 时轮数上限在所有任务上先于预算绑定，四臂花掉完全相同的预算，
+          表格里四列一样的数字什么都比不出来。
+        </div>
       </div>
 
       <div class="row" style="align-items: flex-end">
@@ -276,6 +379,14 @@ button.rung-fixed:disabled {
               </span>
               <span v-else-if="row.kind === 'instrument' && row.summary?.instrument" class="note">
                 coverage {{ row.summary.instrument.coverage }} · acc {{ row.summary.instrument.accuracy }}
+              </span>
+              <span v-else-if="row.kind === 'search' && row.summary?.comparison" class="note">
+                {{ row.summary.arms?.length }} 臂 · {{ row.summary.tasks?.length }} 任务 ·
+                {{ row.summary.comparison.by_arm?.[0]?.arm }} 最快
+                {{ row.summary.comparison.by_arm?.[0]?.mean_cost_to_first_correct ?? '—' }}
+              </span>
+              <span v-else-if="row.kind === 'search'" class="note">
+                搜索 · {{ row.summary?.tasks?.length ?? 0 }} 任务
               </span>
               <span v-else class="note">—</span>
             </td>

@@ -67,9 +67,15 @@ def main() -> int:
     task_id = tasks[0]["task_id"]
 
     space = client.get("/api/candidates", params={"task_id": task_id}).json()
-    assert len(space["candidates"]) == 32, len(space["candidates"])
-    assert space["stats"]["reaches_label"] == 24, space["stats"]
-    print(f"candidates: {len(space['candidates'])} in space, {space['stats']['reaches_label']} reach a label")
+    # The space carries a bandwidth axis (64/32/16/8 bands), so it is neither all-reaching nor
+    # flat: 36 of 38 candidates reach the label check and four distinct bandwidths appear among
+    # them.  Asserted as properties instead of exact counts, because the count depends on how
+    # many tails and paths exist and that is a design choice, not a contract.
+    assert len(space["candidates"]) >= 30, len(space["candidates"])
+    assert space["stats"]["reaches_label"] >= 30, space["stats"]
+    assert space["stats"]["distinct_bandwidths"] > 1, space["stats"]
+    print(f"candidates: {len(space['candidates'])} in space, {space['stats']['reaches_label']} reach a "
+          f"label, {space['stats']['distinct_bandwidths']} distinct bandwidths")
 
     # ---- M channel ---------------------------------------------------------------
     created = client.post("/api/experiments/instrument", json={"name": "check-instrument", "task_limit": 6})
@@ -117,10 +123,49 @@ def main() -> int:
     print(f"export: publishable={body['report']['publishable']} counts={body['report']['counts']} "
           f"bytes={len(download.content)}")
 
+    # ---- S/A channel ---------------------------------------------------------------
+    # One task, one arm: this check is about the HTTP surface and the frozen response shape,
+    # not about the science (which lives in tests/check_search.py and docs/sa-results.md).
+    created = client.post(
+        "/api/experiments/search",
+        json={"name": "check-search", "task_id": task_id, "algorithm": "anchored_sct", "budget": 12.0, "max_rounds": 120},
+    )
+    assert created.status_code == 200, created.text
+    search_id = created.json()["experiment_id"]
+    final = wait(client, search_id)
+    assert final["status"] == "completed", final.get("error")
+    report = client.get(f"/api/experiments/{search_id}/search").json()
+    assert report["tasks"] == [task_id], report.get("tasks")
+    assert len(report["results"]) == 1, len(report["results"])
+    result = report["results"][0]
+    for key in ("arm", "task_id", "budget", "spent", "stop_reason", "selected_candidate_id",
+                "component_credits", "rung_profile", "score", "round_count"):
+        assert key in result, f"search result missing {key}: {sorted(result)}"
+    assert result["round_count"] > 0, result
+    assert "rounds" not in result, "per-round rows must stay out of the aggregate payload"
+    rounds = client.get(
+        f"/api/experiments/{search_id}/search/rounds", params={"task_id": task_id, "arm": result["arm"]}
+    )
+    assert rounds.status_code == 200, rounds.text
+    rounds_body = rounds.json()
+    assert len(rounds_body["rounds"]) == result["round_count"], (
+        len(rounds_body["rounds"]), result["round_count"]
+    )
+    assert rounds_body["learning_curve"], "a run with rounds must have a learning curve"
+    print(f"S/A channel: arm={result['arm']} spent={result['spent']}/{result['budget']} "
+          f"rounds={result['round_count']} stop={result['stop_reason']}")
+
     # ---- refusals: each must refuse, and for the stated reason ----------------------
-    search = client.post("/api/experiments/search")
-    assert search.status_code == 501, search.status_code
-    assert "M+F" in search.json()["detail"], search.json()
+    unlabelled = [t for t in client.get("/api/taskset").json()["tasks"] if "label" not in t["checks"]]
+    assert unlabelled, "the taskset is expected to contain spectrum tasks without a label check"
+    no_label = client.post(
+        "/api/experiments/search", json={"task_id": unlabelled[0]["task_id"], "budget": 5.0}
+    )
+    assert no_label.status_code == 400, no_label.status_code
+    assert "label" in no_label.json()["detail"], no_label.json()
+
+    bad_algorithm = client.post("/api/experiments/search", json={"task_id": task_id, "algorithm": "nope"})
+    assert bad_algorithm.status_code == 400, bad_algorithm.status_code
 
     missing_reference = client.post("/api/experiments/fidelity", json={"name": "bad", "level_ids": ["F0"]})
     assert missing_reference.status_code == 400, missing_reference.status_code
@@ -128,7 +173,8 @@ def main() -> int:
 
     unknown = client.get("/api/experiments/does-not-exist")
     assert unknown.status_code == 404, unknown.status_code
-    print("refusals: search=501, missing-baseline=400, unknown-experiment=404 — all as designed")
+    print("refusals: unlabelled-task=400, unknown-algorithm=400, "
+          "missing-baseline=400, unknown-experiment=404 — all as designed")
 
     print(f"\nworkspace: {WORKSPACE}")
     return 0

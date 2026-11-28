@@ -3,7 +3,10 @@
 Each check is a separate process on purpose: ``check_import`` and ``check_negative`` chdir into
 the main system and initialise its runtime, which must not leak into the others' module state.
 ``check_llm`` skips its live section when no API key is configured, so the suite stays runnable
-offline.
+offline.  ``check_search`` is likewise small (two tasks, four arms) on purpose: it verifies that
+the S/A channel is wired and that its search space is not degenerate.  The publishable
+four-arm table over the 17 non-flat solvable tasks is a separate, much longer run whose numbers
+are recorded in ``docs/sa-results.md``.
 
 Run from ``backend/``::
 
@@ -20,7 +23,15 @@ import sys
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent.parent
-CHECKS = ("check_ladder", "check_export", "check_import", "check_negative", "check_api", "check_llm")
+CHECKS = (
+    "check_ladder",
+    "check_search",
+    "check_export",
+    "check_import",
+    "check_negative",
+    "check_api",
+    "check_llm",
+)
 
 
 def main(argv: list[str] | None = None) -> int:

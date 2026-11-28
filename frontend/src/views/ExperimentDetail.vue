@@ -9,7 +9,15 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { EChartsCoreOption } from 'echarts/core'
-import { api, streamEvents, type ExperimentRow, type FidelityTable, type RungReport } from '../api'
+import {
+  api,
+  streamEvents,
+  type ExperimentRow,
+  type FidelityTable,
+  type RungReport,
+  type SearchRoundsPayload,
+  type SearchSummary,
+} from '../api'
 import { useECharts, theme, palette } from '../useECharts'
 
 const props = defineProps<{ id: string }>()
@@ -17,6 +25,10 @@ const props = defineProps<{ id: string }>()
 const experiment = ref<ExperimentRow | null>(null)
 const fidelity = ref<FidelityTable | null>(null)
 const instrument = ref<Record<string, any> | null>(null)
+const searchReport = ref<SearchSummary | null>(null)
+const searchRounds = ref<SearchRoundsPayload | null>(null)
+const searchTaskId = ref('')
+const searchArm = ref('')
 const observations = ref<Record<string, any>[]>([])
 const events = ref<{ seq: number; type: string; payload: any; created_at: string }[]>([])
 const tab = ref(0)
@@ -34,6 +46,16 @@ const load = async () => {
       fidelity.value = await api.fidelity(props.id)
     } else if (kind === 'instrument') {
       instrument.value = await api.instrument(props.id)
+    } else if (kind === 'search') {
+      searchReport.value = await api.search(props.id)
+      // Default the round-level panel to the task / arm the aggregate table ranks first, so
+      // the reader lands on the headline case instead of an empty picker.
+      const firstResult = searchReport.value?.results?.[0]
+      if (firstResult) {
+        searchTaskId.value = firstResult.task_id
+        searchArm.value = searchReport.value.comparison?.by_arm?.[0]?.arm ?? firstResult.arm
+        await loadRounds()
+      }
     }
     observations.value = (await api.observations(props.id)).observations
     events.value = (await api.events(props.id)).events
@@ -41,6 +63,18 @@ const load = async () => {
     failure.value = (error as Error).message
   } finally {
     loading.value = false
+  }
+}
+
+const loadRounds = async () => {
+  if (!searchTaskId.value || !searchArm.value) return
+  try {
+    searchRounds.value = await api.searchRounds(props.id, searchTaskId.value, searchArm.value)
+  } catch (error) {
+    // A (task, arm) pair the run never reached is a normal miss, not a page failure: the
+    // picker offers only pairs the summary lists, but an arm can drop a task mid-run.
+    searchRounds.value = null
+    failure.value = (error as Error).message
   }
 }
 
@@ -356,6 +390,268 @@ const timelineOption = computed<EChartsCoreOption | null>(() => {
 
 const { host: timelineHost } = useECharts(timelineOption, 260)
 
+// ---- 6. search: arm comparison, learning curve, posteriors, credits -------------------
+
+const armOption = computed<EChartsCoreOption | null>(() => {
+  const rows = searchReport.value?.comparison?.by_arm
+  if (!rows?.length) return null
+  // Sorted by the metric the table is about: whoever reaches a verified correct answer
+  // cheapest is leftmost. Bars are the cost; the label carries hit rate, because an arm
+  // that never found a correct candidate has no cost to compare and must not look cheap.
+  return {
+    ...theme,
+    grid: { ...theme.grid, left: 92, right: 46, top: 18, bottom: 34, containLabel: false },
+    tooltip: {
+      ...theme.tooltip,
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (params: any) => {
+        const row = rows[params[0].dataIndex]
+        return [
+          `<b>${row.arm}</b>`,
+          `命中 ${Math.round(row.hit_rate * 100)}% (n=${row.n})`,
+          `首次命中成本均值 ${row.mean_cost_to_first_correct ?? '—'}`,
+          `总花费 ${row.total_cost}`,
+          `轮数 ${row.mean_rounds}`,
+        ].join('<br/>')
+      },
+    },
+    xAxis: {
+      type: 'value',
+      name: 'cost to first correct',
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
+      splitLine: theme.splitLine,
+      axisLine: theme.axisLine,
+    },
+    yAxis: {
+      type: 'category',
+      data: rows.map((row) => row.arm),
+      axisLabel: { color: '#57606a', fontSize: 10.5 },
+      axisLine: theme.axisLine,
+      axisTick: { show: false },
+    },
+    series: [
+      {
+        type: 'bar',
+        barMaxWidth: 26,
+        data: rows.map((row) => ({
+          value: row.mean_cost_to_first_correct ?? 0,
+          itemStyle: {
+            color: row.arm === 'anchored_sct' ? palette.accent : row.hit_rate < 1 ? palette.bad : palette.good,
+            borderRadius: [0, 3, 3, 0],
+          },
+          label: {
+            show: true,
+            position: 'right',
+            color: '#57606a',
+            fontSize: 10,
+            formatter: row.mean_cost_to_first_correct == null ? '未命中' : '',
+          },
+        })),
+      },
+    ],
+  }
+})
+
+// Fixed height rather than one derived from the arm count: the height is read once at setup,
+// when the report has not loaded yet, so a computed height would always be the empty-case one.
+const { host: armHost } = useECharts(armOption, 190)
+
+const curveOption = computed<EChartsCoreOption | null>(() => {
+  const curve = searchRounds.value?.learning_curve
+  if (!curve?.length) return null
+  const firstFound = curve.find((point) => point.found)
+  return {
+    ...theme,
+    grid: { ...theme.grid, top: 40 },
+    tooltip: {
+      ...theme.tooltip,
+      trigger: 'axis',
+      formatter: (params: any) => {
+        const point = curve[params[0].dataIndex]
+        return [
+          `轮 ${point.round} · 已花 ${point.spent}`,
+          `最高后验均值 ${point.best_mean ?? '—'}`,
+          `是否已找到正确 ${point.found ? '是' : '否'}`,
+          point.correct == null ? '' : `本轮判定 ${point.correct ? '正确' : '错误'}`,
+        ].join('<br/>')
+      },
+    },
+    legend: { ...theme.legend, top: 0, right: 0 },
+    xAxis: {
+      type: 'value',
+      name: '累计花费',
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
+      splitLine: theme.splitLine,
+      axisLine: theme.axisLine,
+    },
+    yAxis: {
+      type: 'value',
+      name: '后验均值 / 已找到',
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      min: 0,
+      axisLabel: { color: '#57606a' },
+      splitLine: theme.splitLine,
+      axisLine: theme.axisLine,
+    },
+    series: [
+      {
+        name: '策略相信的最高后验',
+        type: 'line',
+        smooth: true,
+        symbol: 'none',
+        lineStyle: { color: palette.accent, width: 2 },
+        data: curve.map((point) => [point.spent, point.best_mean]),
+      },
+      {
+        name: '实际已找到正确',
+        type: 'line',
+        step: 'end',
+        symbol: 'none',
+        lineStyle: { color: palette.good, width: 1.6, type: 'dashed' },
+        data: curve.map((point) => [point.spent, point.found ? 1 : 0]),
+        markPoint: firstFound
+          ? {
+              symbol: 'pin',
+              symbolSize: 34,
+              itemStyle: { color: palette.good },
+              label: { color: '#ffffff', fontSize: 9, formatter: '首次命中' },
+              data: [{ coord: [firstFound.spent, 1] }],
+            }
+          : undefined,
+      },
+    ],
+  }
+})
+
+const { host: curveHost } = useECharts(curveOption, 280)
+
+const currentResult = computed(() =>
+  (searchReport.value?.results ?? []).find(
+    (item) => item.task_id === searchTaskId.value && item.arm === searchArm.value,
+  ),
+)
+
+const posteriorOption = computed<EChartsCoreOption | null>(() => {
+  const rows = currentResult.value?.posteriors ?? []
+  if (!rows.length) return null
+  const ranked = [...rows].sort((a, b) => b.mean - a.mean).slice(0, 14).reverse()
+  const selected = searchRounds.value?.selected_candidate_id
+  return {
+    ...theme,
+    grid: { ...theme.grid, left: 132, right: 34, top: 16, bottom: 28, containLabel: false },
+    tooltip: {
+      ...theme.tooltip,
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (params: any) => {
+        const row = ranked[params[0].dataIndex]
+        return [
+          `<b>${row.candidate_id}</b>`,
+          `后验均值 ${row.mean.toFixed(4)} ± ${row.std.toFixed(4)}`,
+          `直接观测 ${row.direct_observation} · 转移 ${row.transferred_component_count}`,
+          `区间 [${row.lower_bound.toFixed(3)}, ${row.upper_bound.toFixed(3)}]`,
+        ].join('<br/>')
+      },
+    },
+    xAxis: {
+      type: 'value',
+      name: '后验均值',
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
+      splitLine: theme.splitLine,
+      axisLine: theme.axisLine,
+    },
+    yAxis: {
+      type: 'category',
+      data: ranked.map((row) => row.candidate_id.slice(-10)),
+      axisLabel: { color: '#57606a', fontSize: 10, fontFamily: 'monospace' },
+      axisLine: theme.axisLine,
+      axisTick: { show: false },
+    },
+    series: [
+      {
+        type: 'bar',
+        barMaxWidth: 18,
+        data: ranked.map((row) => ({
+          value: row.mean,
+          itemStyle: {
+            color: row.candidate_id === selected ? palette.good : palette.accent,
+            borderRadius: [0, 3, 3, 0],
+          },
+        })),
+      },
+    ],
+  }
+})
+
+const { host: posteriorHost } = useECharts(posteriorOption, 240)
+
+const creditOption = computed<EChartsCoreOption | null>(() => {
+  const result = searchReport.value?.results?.find(
+    (item) => item.task_id === searchTaskId.value && item.arm === searchArm.value,
+  )
+  const rows = result?.component_credits
+  if (!rows?.length) return null
+  // Only the components that actually carry credit: the shared root of every candidate earns
+  // a large document frequency and a large credit, and plotting the whole list would let one
+  // uninformative row set the axis for all the rows that discriminate.
+  const ranked = [...rows].sort((a, b) => b.credit - a.credit).slice(0, 12).reverse()
+  return {
+    ...theme,
+    grid: { ...theme.grid, left: 320, right: 44, top: 16, bottom: 28, containLabel: false },
+    tooltip: {
+      ...theme.tooltip,
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (params: any) => {
+        const row = ranked[params[0].dataIndex]
+        return [
+          `<b>${row.component}</b>`,
+          `信用 ${row.credit.toFixed(4)}`,
+          `出现在 ${row.document_frequency} 个候选里`,
+          row.is_prefix ? '属于共享前缀' : '',
+        ].join('<br/>')
+      },
+    },
+    xAxis: {
+      type: 'value',
+      name: '信用',
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
+      splitLine: theme.splitLine,
+      axisLine: theme.axisLine,
+    },
+    yAxis: {
+      type: 'category',
+      data: ranked.map((row) => row.component.replace('Agent:', '')),
+      // 10px with 12 rows needs vertical room; at 240px tall the labels overlapped into an
+      // illegible block, which defeats the point of a chart whose whole message is which row
+      // is long.  The host height below is raised to match.
+      axisLabel: { color: '#57606a', fontSize: 10, interval: 0 },
+      axisLine: theme.axisLine,
+      axisTick: { show: false },
+    },
+    series: [
+      {
+        type: 'bar',
+        barMaxWidth: 16,
+        data: ranked.map((row) => ({
+          value: row.credit,
+          itemStyle: {
+            color: row.is_prefix ? palette.dim : palette.ref,
+            borderRadius: [0, 3, 3, 0],
+          },
+        })),
+      },
+    ],
+  }
+})
+
+const { host: creditHost } = useECharts(creditOption, 340)
+
 // ---- tables -------------------------------------------------------------------------
 
 const taskRows = computed(() => {
@@ -610,6 +906,195 @@ const badgeClass = (value?: string | null) =>
           <span class="caption">{{ events.length }} 个事件，全部落库、刷新可重放</span>
         </div>
         <div ref="timelineHost" class="chart"></div>
+      </div>
+    </template>
+
+    <!-- search channel: S/A -->
+    <template v-if="searchReport">
+      <div class="card">
+        <div class="metric-row">
+          <div class="metric">
+            <span class="label">臂 × 任务「命中」</span>
+            <span class="value">
+              {{ searchReport.comparison?.by_arm?.[0]?.arm ?? '—' }}
+            </span>
+            <span class="foot">
+              {{ searchReport.arms?.length ?? 0 }} 臂 × {{ searchReport.tasks?.length ?? 0 }} 任务 · 预算
+              {{ searchReport.budget }}
+            </span>
+          </div>
+          <div class="metric">
+            <span class="label">最快臂成本</span>
+            <span class="value">
+              {{ searchReport.comparison?.by_arm?.[0]?.mean_cost_to_first_correct ?? '—' }}
+            </span>
+            <span class="foot">
+              命中率 {{ Math.round((searchReport.comparison?.by_arm?.[0]?.hit_rate ?? 0) * 100) }}%
+            </span>
+          </div>
+          <div class="metric">
+            <span class="label">anchored_sct</span>
+            <span class="value">
+              {{ searchReport.comparison?.by_arm?.find((a) => a.arm === 'anchored_sct')?.mean_cost_to_first_correct ?? '—' }}
+            </span>
+            <span class="foot">本研究的锚定信用臂</span>
+          </div>
+          <div class="metric">
+            <span class="label">墙钟</span>
+            <span class="value small">{{ searchReport.wall_seconds ?? '—' }}s</span>
+            <span class="foot">{{ observations.length }} 次真实执行</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>四臂：首次可验证正确之前的成本</h2>
+          <span class="caption">红=命中率不足 100%，该臂根本没有可比的成本，不是“更便宜”</span>
+        </div>
+        <div ref="armHost" class="chart"></div>
+        <div class="note">
+          {{ searchReport.comparison?.note }}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>配对差值 vs anchored_sct</h2>
+          <span class="caption">只在双方都命中的任务上配对；负值表示对方更省</span>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>臂</th>
+                <th class="num">配对数 n</th>
+                <th class="num">平均差值</th>
+                <th>95% CI</th>
+                <th>读法</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="pair in searchReport.comparison?.paired_vs_anchored ?? []" :key="pair.arm">
+                <td class="mono">{{ pair.arm }}</td>
+                <td class="num">{{ pair.n }}</td>
+                <td class="num">{{ pair.mean_delta ?? '—' }}</td>
+                <td class="mono" style="font-size: 11px">
+                  {{ pair.ci95 ? `[${pair.ci95[0]}, ${pair.ci95[1]}]` : '—' }}
+                </td>
+                <td>
+                  <span
+                    v-if="!pair.ci95"
+                    class="note"
+                  >配对数不足，不给区间（一个差值没有区间，报区间等于编造）</span>
+                  <span
+                    v-else-if="pair.ci95[0] > 0 || pair.ci95[1] < 0"
+                    class="badge"
+                    :class="pair.mean_delta != null && pair.mean_delta < 0 ? 'pass' : 'fail'"
+                  >{{ pair.mean_delta != null && pair.mean_delta < 0 ? '更省' : '更贵' }}</span>
+                  <span v-else class="badge undetermined">区间跨 0</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>逐轮明细</h2>
+          <span class="caption">选一个 (任务, 臂) 看它每一轮买了什么、相信什么</span>
+        </div>
+        <div class="row" style="margin-bottom: 10px">
+          <label class="field">
+            任务
+            <select v-model="searchTaskId" style="width: 260px" @change="loadRounds">
+              <option v-for="task in searchReport.tasks ?? []" :key="task" :value="task">{{ task }}</option>
+            </select>
+          </label>
+          <label class="field">
+            臂
+            <select v-model="searchArm" style="width: 180px" @change="loadRounds">
+              <option v-for="arm in searchReport.arms ?? []" :key="arm" :value="arm">{{ arm }}</option>
+            </select>
+          </label>
+          <span class="spacer"></span>
+          <span v-if="searchRounds" class="note">
+            {{ searchRounds.rounds.length }} 轮 · 花掉 {{ searchRounds.spent }} ·
+            停止原因 {{ searchRounds.stop_reason }}
+          </span>
+        </div>
+
+        <div v-if="currentResult" class="panel-grid two">
+          <div>
+            <div class="card-head">
+              <h2 style="font-size: 13px">学习曲线</h2>
+              <span class="caption">蓝=策略相信的最高后验；绿=实际已找到正确</span>
+            </div>
+            <div ref="curveHost" class="chart"></div>
+          </div>
+          <div>
+            <div class="card-head">
+              <h2 style="font-size: 13px">后验排序</h2>
+              <span class="caption">前 14 个；绿=最终被选中</span>
+            </div>
+            <div ref="posteriorHost" class="chart"></div>
+          </div>
+        </div>
+
+        <div v-if="searchRounds?.score" class="note" style="margin-top: 8px">
+          选中 {{ searchRounds.selected_candidate_id ?? '—' }} ·
+          全保真判定 {{ searchRounds.confirmation?.label_outcome ?? '—' }} ·
+          首次命中成本 {{ searchRounds.score.first_correct_cost ?? '未命中' }}
+        </div>
+
+        <div v-if="searchRounds?.rounds?.length" class="scroll-x" style="margin-top: 10px">
+          <table>
+            <thead>
+              <tr>
+                <th class="num">轮</th>
+                <th>候选</th>
+                <th>档</th>
+                <th>原因</th>
+                <th class="num">后验均值</th>
+                <th class="num">预测成本</th>
+                <th class="num">实际成本</th>
+                <th class="num">累计</th>
+                <th>判定</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in searchRounds.rounds.slice(0, 80)" :key="row.round_index">
+                <td class="num">{{ row.round_index }}</td>
+                <td class="mono" style="font-size: 11px">{{ row.candidate_id.slice(-10) }}</td>
+                <td class="mono">{{ row.level_id }}</td>
+                <td class="note">{{ row.reason }}</td>
+                <td class="num">{{ row.posterior_mean?.toFixed?.(4) ?? row.posterior_mean }}</td>
+                <td class="num">{{ row.predicted_cost }}</td>
+                <td class="num">{{ row.actual_cost }}</td>
+                <td class="num">{{ row.spent_after }}</td>
+                <td>
+                  <span v-if="row.label_outcome" class="badge" :class="badgeClass(row.label_outcome)">
+                    {{ row.label_outcome }}
+                  </span>
+                  <span v-else class="note">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>组件信用</h2>
+          <span class="caption">灰=共享前缀（几乎所有候选都有），紫=真正有区分力的组件</span>
+        </div>
+        <div ref="creditHost" class="chart"></div>
+        <div class="note">
+          这条图是本研究最重要的负结果所在：共享前缀拿到了大部分信用，而决定诊断答案的
+          包络带宽只分到很小一份。信用单元必须包含改变输出的参数，否则锚定会奖励“所有候选都一样”的部分。
+        </div>
       </div>
     </template>
 

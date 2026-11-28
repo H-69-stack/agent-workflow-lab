@@ -57,7 +57,7 @@ const readiness = () => {
           {{ readiness().text }}
         </div>
         <div v-if="failure" style="color: var(--bad)">API 不可达</div>
-        <div v-else-if="status">M+F 通道 · S/A 未实现</div>
+        <div v-else-if="status">M · F · S · A 四通道</div>
       </div>
     </aside>
 

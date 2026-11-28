@@ -27,9 +27,25 @@ from __future__ import annotations
 
 import hashlib
 import itertools
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from lab.contracts import Candidate, GraphNode, WorkflowGraph
+
+#: Envelope band resolutions the space is allowed to choose from.  This is a *real* axis, and
+#: it is here because the alternative was measured and found degenerate: with structure alone,
+#: all 24 label-reaching candidates hand ``fault_diagnosis`` byte-identical ``features_74`` and
+#: therefore return one and the same label.  A search over that space cannot ever "find a better
+#: workflow" at the label level — it can only find the same answer at different prices, which is
+#: a fidelity question (the F channel), not a structural one.  Measured effect of this axis, e.g.
+#: on ``cwru-diagnosis-3b5ce017ab``: 64 bands -> outer_race (correct), 16 -> inner_race, 8 -> ball.
+#: Note it is *not* monotone: on ``cwru-diagnosis-56f65c82a1`` 64 bands answers inner_race (wrong)
+#: while 8 bands answers ball (correct).  That non-monotonicity is what makes it worth searching.
+BAND_OPTIONS: Tuple[int, ...] = (64, 32, 16, 8)
+
+#: How much of the post-diagnosis tail to build.  Kept as a separate axis because it changes the
+#: exported workflow and the report checks, and is deliberately *independent* of the label axis:
+#: it must never be mistaken for something that improves diagnosis.
+TAILS: Tuple[str, ...] = ("none", "recommendation", "full")
 
 #: Analysis paths that can feed a diagnosis, cheapest first.  Each is a real capability in
 #: the kernel with a real output contract; none is a placeholder.
@@ -70,11 +86,15 @@ def _build(
     task_id: str,
     path_key: str,
     *,
-    with_bearing_freqs: bool,
-    with_recommendation: bool,
-    with_report: bool,
+    n_bands: int,
+    tail: str,
 ) -> WorkflowGraph:
-    """Compose one DAG.  Node ids are positional so two equal graphs compare equal."""
+    """Compose one DAG.  Node ids are positional so two equal graphs compare equal.
+
+    ``n_bands`` is written into the envelope step's ``inputs`` rather than into a lab-side
+    override: the executor resolves ``{{...}}`` bindings and nothing else, so a parameter that
+    is not in the graph is a parameter the exported workflow cannot reproduce.
+    """
 
     path = ANALYSIS_PATHS[path_key]
     nodes: List[GraphNode] = []
@@ -122,6 +142,7 @@ def _build(
             inputs = {
                 "signal": f"{{{{{n1}.signal}}}}",
                 "sample_rate": f"{{{{{n1}.sample_rate}}}}",
+                "n_bands": int(n_bands),
             }
             output_key = "envelope_result"
         elif skill == "spectral_peak_pick":
@@ -153,21 +174,6 @@ def _build(
         analysis_ids.append(nid)
         last = nid
 
-    if with_bearing_freqs:
-        nid = _node_id(next(counter))
-        nodes.append(
-            GraphNode(
-                node_id=nid,
-                agent="SignalProcessingAgent",
-                skill="bearing_characteristic_frequencies",
-                depends_on=[n1],
-                inputs={"shaft_hz": "{{inputs.shaft_hz}}"},
-                output_key="bearing_frequencies",
-                risk_level="low",
-                task_name="轴承特征频率",
-            )
-        )
-
     diagnosis_id = None
     if path["feeds"]:
         # the feature vector has to come from the envelope step, wherever it sits
@@ -194,7 +200,7 @@ def _build(
             )
             diagnosis_id = nid
 
-    if with_recommendation and diagnosis_id:
+    if tail in ("recommendation", "full") and diagnosis_id:
         nid = _node_id(next(counter))
         nodes.append(
             GraphNode(
@@ -212,24 +218,20 @@ def _build(
             )
         )
 
-    if with_report:
-        parents = [n for n in (diagnosis_id,) if n]
-        if any(n.skill == "maintenance_recommendation" for n in nodes):
-            parents.append(nodes[-1].node_id)
-        if analysis_ids:
-            parents.append(analysis_ids[0])
+    if tail == "full" and diagnosis_id:
         nid = _node_id(next(counter))
         nodes.append(
             GraphNode(
                 node_id=nid,
                 agent="ReportAgent",
                 skill="diagnostic_report_generation",
-                depends_on=sorted(set(parents)),
+                depends_on=[diagnosis_id],
                 inputs={
-                    "label": f"{{{{{diagnosis_id}.label}}}}" if diagnosis_id else None,
-                    "confidence": f"{{{{{diagnosis_id}.confidence}}}}" if diagnosis_id else 0.0,
-                    "recommendation": "{{" + (nodes[-1].node_id if nodes else "") + ".recommendation}}",
-                    "dominant_frequency": f"{{{{{analysis_ids[0]}.dominant_frequency}}}}" if analysis_ids else None,
+                    "label": f"{{{{{diagnosis_id}.label}}}}",
+                    "confidence": f"{{{{{diagnosis_id}.confidence}}}}",
+                    "recommendation": "{{"
+                    + (nodes[-1].node_id if nodes and nodes[-1].skill == "maintenance_recommendation" else "")
+                    + ".recommendation}}",
                 },
                 output_key="report",
                 risk_level="low",
@@ -245,46 +247,64 @@ def _build(
     return WorkflowGraph(nodes=nodes)
 
 
-def enumerate_space(task_id: str, *, max_candidates: int = 40) -> List[Candidate]:
+def _space_axes(path_key: str) -> Iterator[Tuple[int, str]]:
+    """The ``(n_bands, tail)`` combinations that are *meaningful* for one analysis path.
+
+    Only paths that actually run the envelope step get to vary ``n_bands``: on a path with no
+    envelope node the parameter is never read, so enumerating it would create N graphs that the
+    fingerprint then collapses into one.  Emitting them is not wrong, only wasteful, and worse,
+    it makes ``size`` over-count what the search can actually choose between.
+    """
+
+    bands = BAND_OPTIONS if any(s == "envelope_spectrum_analysis" for s in ANALYSIS_PATHS[path_key]["steps"]) else (BAND_OPTIONS[0],)
+    for bands_value, tail in itertools.product(bands, TAILS):
+        yield bands_value, tail
+
+
+def enumerate_space(task_id: str, *, max_candidates: int = 64) -> List[Candidate]:
     """Enumerate the declared space deterministically.
 
     Determinism matters: two analysts running the same command must get the same candidate
     ids, otherwise no experiment is reproducible from the console line printed in a paper.
+
+    Ordering is deliberate: paths that can reach a label come first, so a truncated space is
+    truncated at its least informative end.  A graph that cannot reach a label is still a legal
+    workflow (it just scores worse); keeping it is what lets the M channel *measure* that
+    difference instead of having the space exclude it a priori.
     """
+
+    label_paths = [k for k, v in ANALYSIS_PATHS.items() if v["feeds"]]
+    blind_paths = [k for k, v in ANALYSIS_PATHS.items() if not v["feeds"]]
 
     candidates: List[Candidate] = []
     seen: Dict[str, str] = {}
 
-    for path_key in ANALYSIS_PATHS:
-        for with_freqs, with_rec, with_report in itertools.product((False, True), (True, False), (True, False)):
-            graph = _build(
-                task_id,
-                path_key,
-                with_bearing_freqs=with_freqs,
-                with_recommendation=with_rec,
-                with_report=with_report,
-            )
-            # A graph that cannot reach a label is still a legal workflow (it just scores
-            # worse); keeping it is what lets the M-channel *measure* the difference
-            # instead of having the space exclude it a priori.
+    for path_key in label_paths + blind_paths:
+        for n_bands, tail in _space_axes(path_key):
+            graph = _build(task_id, path_key, n_bands=n_bands, tail=tail)
             fingerprint = graph.fingerprint()
             if fingerprint in seen:
                 continue
             candidate_id = f"c-{fingerprint}"
             seen[fingerprint] = candidate_id
+            reaches = bool(ANALYSIS_PATHS[path_key]["feeds"])
+            reason = ANALYSIS_PATHS[path_key]["note"]
+            if reaches:
+                # Say the two axes out loud in the record.  A candidate whose reason does not
+                # mention its bandwidth is a candidate whose selection cannot be explained.
+                reason = f"{reason}；包络 {n_bands} 带，尾部 {tail}"
             candidates.append(
                 Candidate(
                     candidate_id=candidate_id,
                     task_id=task_id,
                     graph=graph,
                     strategy="enumerated",
-                    reason=ANALYSIS_PATHS[path_key]["note"],
+                    reason=reason,
                     metadata={
                         "analysis_path": path_key,
-                        "with_bearing_frequencies": with_freqs,
-                        "with_recommendation": with_rec,
-                        "with_report": with_report,
-                        "reaches_label": bool(ANALYSIS_PATHS[path_key]["feeds"]),
+                        "n_bands": n_bands,
+                        "tail": tail,
+                        "reaches_label": reaches,
                         "depth": graph.depth(),
                     },
                 )
@@ -300,8 +320,10 @@ def enumerate_space(task_id: str, *, max_candidates: int = 40) -> List[Candidate
 def mutate(candidate: Candidate, *, seed: int = 0) -> Optional[Candidate]:
     """One structural neighbour: insert, delete or rewire a middle node.
 
-    Kept for the S/A channels, which are out of scope this round but whose endpoint exists
-    so that a later study does not have to redesign the candidate record.
+    A structural edit alone cannot change a diagnosis on this space (all label-reaching graphs
+    hand ``fault_diagnosis`` the same features), so this is used as the *proposal* operator —
+    an LLM or a random policy names an edit, this function applies it — and never as evidence
+    that a neighbour is better.  The value of a neighbour is measured, not implied.
     """
 
     graph = candidate.graph
@@ -371,8 +393,14 @@ def mutate(candidate: Candidate, *, seed: int = 0) -> Optional[Candidate]:
     )
 
 
-def space_stats(task_id: str = "*", max_candidates: int = 40) -> Dict[str, Any]:
-    """Report the space's size and shape instead of silently capping it."""
+def space_stats(task_id: str = "*", max_candidates: int = 64) -> Dict[str, Any]:
+    """Report the space's size and shape instead of silently capping it.
+
+    ``distinct_bandwidths`` is the number that matters for the S/A channels: if it is 1 the
+    space is structurally rich but computationally flat, and a search over it can only buy the
+    same answer at different prices.  Reporting it keeps that degeneracy visible instead of
+    letting it masquerade as "the search did not help".
+    """
 
     candidates = enumerate_space(task_id, max_candidates=max_candidates)
     reaches = sum(1 for c in candidates if c.metadata.get("reaches_label"))
@@ -380,13 +408,26 @@ def space_stats(task_id: str = "*", max_candidates: int = 40) -> Dict[str, Any]:
     for candidate in candidates:
         depth = candidate.graph.depth()
         depths[depth] = depths.get(depth, 0) + 1
+    bandwidths = sorted({int(c.metadata.get("n_bands", 0)) for c in candidates if c.metadata.get("reaches_label")})
+    tails = sorted({str(c.metadata.get("tail")) for c in candidates if c.metadata.get("reaches_label")})
     return {
         "size": len(candidates),
         "reaches_label": reaches,
         "cannot_reach_label": len(candidates) - reaches,
         "depth_histogram": {str(k): v for k, v in sorted(depths.items())},
+        "bandwidth_options": list(BAND_OPTIONS),
+        "distinct_bandwidths": len(bandwidths),
+        "bandwidths_reaching_label": bandwidths,
+        "tail_options": list(TAILS),
+        "tails_reaching_label": tails,
         "analysis_paths": [
-            {"key": key, "note": value["note"], "steps": value["steps"], "reaches_label": bool(value["feeds"])}
+            {
+                "key": key,
+                "note": value["note"],
+                "steps": value["steps"],
+                "reaches_label": bool(value["feeds"]),
+                "varies_bandwidth": any(s == "envelope_spectrum_analysis" for s in value["steps"]),
+            }
             for key, value in ANALYSIS_PATHS.items()
         ],
         "max_candidates": max_candidates,

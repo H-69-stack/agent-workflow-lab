@@ -17,6 +17,7 @@ than omitted: the plan's own order is M -> F -> S -> A, and the UI shows what is
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import traceback
@@ -381,19 +382,256 @@ def _flip_matrix(table: Dict[str, Dict[str, Dict[str, Any]]], task_order: List[s
     return {"levels": level_ids, "matrix": matrix}
 
 
-# --------------------------------------------------------------------------- S/A stubs
+# --------------------------------------------------------------------------- S/A channel
 
-def run_search_experiment(runner: ExperimentRunner, *, policy: str = "sct_mfws", budget: float = 30.0) -> Dict[str, Any]:
-    """S/A channel — deliberately not implemented in this milestone.
+def run_search_experiment(
+    runner: ExperimentRunner,
+    *,
+    task_id: Optional[str] = None,
+    algorithm: str = "anchored_sct",
+    budget: float = 60.0,
+    max_rounds: int = 400,
+    seed: int = 41,
+    task_limit: Optional[int] = None,
+    task_ids: Optional[Sequence[str]] = None,
+    dataset: Optional[str] = None,
+    max_candidates: int = 40,
+    exploration: float = 1.0,
+    compare_arms: bool = False,
+    confirm_at_reference: bool = True,
+) -> Dict[str, Any]:
+    """S/A channel: spend a budget searching, under one arm or all four.
 
-    The interface is fixed so the UI can show it, and so the next milestone is a drop-in
-    rather than a refactor: a policy needs ``(candidate space, fidelity ladder, cost
-    budget) -> (chosen candidate, observations, decisions)``.  Shipping it as a stub that
-    says so is more honest than shipping a placeholder that looks like a result.
+    Two modes, and the difference matters for what a reader may conclude:
+
+    ``compare_arms=False``
+        One arm on one task.  Fast; for inspecting the mechanism (what did it pick, why).
+
+    ``compare_arms=True``
+        All four arms on the *same* task(s), each with its **own** fresh budget.  This is the
+        only mode that can support a comparative claim, because reusing one budget across
+        arms would let the first arm change the second arm's starting conditions.
+
+    Sharing the candidate pool across arms is the opposite call, and deliberate: the arms must
+    face the same space or the comparison measures the pool, not the algorithm.
+
+    ``task_ids`` names an explicit task list; without it the run takes ``task_id`` (one task) or
+    ``task_limit`` from the front of the labelled set.  An explicit list exists because the
+    publishable comparison runs on the 17 tasks whose search space is non-flat, and "the first
+    N labelled tasks" is a different, weaker sample than "these 17".
+
+    Calibration is measured **once per task** and shared by every arm.  It answers "how much
+    does each rung damage the answer", which is a property of the ladder and the classifier —
+    not of the search algorithm under test.  Charging it per arm would make each of four arms
+    pay the same ~8.85 to re-measure the same constant out of a 60-unit budget, i.e. spend
+    most of the budget on setup and less on the thing being compared.  It is still reported,
+    per task, as ``calibration_cost``, so nothing is hidden from the cost table.
     """
 
-    raise NotImplementedError(
-        "S/A 通道（工作流搜索与信用分配）尚未实现：本轮范围是 M+F。"
-        f" 已注册的接口：policy={policy!r}, budget={budget}，"
-        " 需要 (候选空间, 保真阶梯, 成本预算) -> (选中候选, 观测, 决策序列)。"
+    from lab.selector import ARMS, calibrate_rungs, run_search
+
+    from lab.taskset import taskset
+
+    ts = taskset()
+    if task_ids:
+        picked = []
+        for wanted in task_ids:
+            task = ts.by_id().get(wanted)
+            if task is None:
+                raise RuntimeError(f"unknown task {wanted!r}")
+            picked.append(task)
+        tasks = picked
+    elif task_id:
+        task = ts.by_id().get(task_id)
+        if task is None:
+            raise RuntimeError(f"unknown task {task_id!r}")
+        tasks = [task]
+    else:
+        tasks = ts.labelled()
+        if dataset:
+            tasks = [t for t in tasks if t.get("dataset") == dataset]
+        if task_limit:
+            tasks = tasks[:task_limit]
+    if not tasks:
+        raise RuntimeError("no labelled tasks matched the filter")
+
+    arms = list(ARMS) if compare_arms else [algorithm]
+    unknown = [a for a in arms if a not in ARMS]
+    if unknown:
+        raise RuntimeError(f"unknown arm(s) {unknown}; known {list(ARMS)}")
+
+    results: List[Dict[str, Any]] = []
+    calibration: Dict[str, float] = {}
+    for task in tasks:
+        space = enumerate_space(task["task_id"], max_candidates=max_candidates)
+        profile = calibrate_rungs(runner, task, space)
+        calibration[task["task_id"]] = round(profile.cost, 6)
+        runner.emit(
+            "search.calibrated",
+            task_id=task["task_id"],
+            cost=round(profile.cost, 6),
+            agreement=profile.agreement,
+            samples=profile.samples,
+        )
+        for arm in arms:
+            runner.emit("search.begin", task_id=task["task_id"], arm=arm, budget=budget, arms=arms)
+            result = run_search(
+                runner,
+                task=task,
+                arm=arm,
+                budget=budget,
+                max_rounds=max_rounds,
+                seed=seed,
+                max_candidates=max_candidates,
+                exploration=exploration,
+                confirm_at_reference=confirm_at_reference,
+                profile=profile,
+            )
+            results.append(result)
+
+    summary: Dict[str, Any] = {
+        "mode": "compare" if compare_arms else "single",
+        "arms": arms,
+        "tasks": [t["task_id"] for t in tasks],
+        "budget": budget,
+        "calibration_cost": calibration,
+        "results": results,
+    }
+    if compare_arms and len(arms) > 1:
+        summary["comparison"] = _compare_arms(results)
+
+    # The per-task dict is convenient for scripts; the ``SelectionResult`` shape the roadmap
+    # fixed is what the UI and the paper tables read, so it stays at the top level for the
+    # single-arm case.
+    if not compare_arms and len(results) == 1:
+        summary.update(
+            {
+                "experiment_id": runner.experiment_id,
+                "selected_candidate_id": results[0]["selected_candidate_id"],
+                "stop_reason": results[0]["stop_reason"],
+                "total_cost": results[0]["spent"],
+                "rounds": results[0]["rounds"],
+                "component_credits": results[0]["component_credits"],
+                "eliminated_candidates": results[0]["eliminated_candidates"],
+            }
+        )
+    runner.emit("search.summary", summary={k: v for k, v in summary.items() if k != "results"})
+    return summary
+
+
+def _compare_arms(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Per-arm aggregates plus the paired comparison the A-channel claim needs.
+
+    Pairing is per (task, arm) on **cost-to-first-correct**, because that is the anytime
+    quantity that distinguishes the arms.  Total ``spent`` cannot: every arm that runs until
+    the space is exhausted spends the same, so a paired test on it compares four copies of one
+    number (measured at budget 60: 59.40/59.60/59.90/59.95).  Arms that never found a correct
+    candidate are reported by ``hit_rate`` and excluded from the cost comparison — giving them
+    the full budget as their "cost to succeed" would make failing look free.
+
+    With one task there is no pairing at all, so the interval is reported as ``None`` rather
+    than as a zero-width interval that would look like certainty.
+    """
+
+    by_arm: Dict[str, List[Dict[str, Any]]] = {}
+    for result in results:
+        by_arm.setdefault(result["arm"], []).append(result)
+
+    rows = []
+    for arm, arm_results in by_arm.items():
+        scores = [r.get("score") or {} for r in arm_results]
+        costs = [float(r["spent"]) for r in arm_results]
+        hits = [s.get("first_correct_cost") for s in scores]
+        hit_values = [float(h) for h in hits if h is not None]
+        correct = [bool(s.get("any_correct_at_reference")) for s in scores]
+        confirmed = [bool(r.get("selected_confirmed")) for r in arm_results]
+        rows.append(
+            {
+                "arm": arm,
+                "n": len(arm_results),
+                "hit_rate": round(sum(1 for h in hits if h is not None) / len(hits), 4) if hits else None,
+                "mean_cost_to_first_correct": (
+                    round(sum(hit_values) / len(hit_values), 4) if hit_values else None
+                ),
+                "mean_cost": round(sum(costs) / len(costs), 4) if costs else None,
+                "total_cost": round(sum(costs), 4),
+                "correct_rate": round(sum(correct) / len(correct), 4) if correct else None,
+                "confirmed_rate": round(sum(confirmed) / len(confirmed), 4) if confirmed else None,
+                "mean_rounds": round(
+                    sum(len(r.get("rounds") or []) for r in arm_results) / len(arm_results), 3
+                ),
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            row["mean_cost_to_first_correct"]
+            if row["mean_cost_to_first_correct"] is not None
+            else (math.inf if not row["hit_rate"] else row["mean_cost"]),
+            row["arm"],
+        )
     )
+
+    paired = _paired_deltas(by_arm, reference="anchored_sct")
+    return {
+        "by_arm": rows,
+        "paired_vs_anchored": paired,
+        "metric": "cost_to_first_correct",
+        "note": (
+            "配对差 = 同任务上该臂的「首次正确成本」减去 anchored_sct 的；负值表示该臂更省、正值表示 anchored 更省。"
+            " 只在两臂都命中的任务上配对；未命中的任务计入 hit_rate，不进入成本比较——"
+            " 把全预算当作失败臂的成功成本会让失败看起来免费。"
+            " n<2 时不给置信区间——一个差值没有区间，报区间等于编造。"
+        ),
+    }
+
+
+def _paired_deltas(by_arm: Dict[str, List[Dict[str, Any]]], *, reference: str) -> List[Dict[str, Any]]:
+    base = {
+        r["task_id"]: (r.get("score") or {}).get("first_correct_cost")
+        for r in by_arm.get(reference, [])
+    }
+    if not base:
+        return []
+    out = []
+    for arm, arm_results in by_arm.items():
+        if arm == reference:
+            continue
+        deltas = []
+        for result in arm_results:
+            anchored = base.get(result["task_id"])
+            mine = (result.get("score") or {}).get("first_correct_cost")
+            if anchored is None or mine is None:
+                continue
+            # arm minus anchored, so that a **negative** delta means "this arm reached a correct
+            # workflow on less budget".  Same convention as ``docs/sa-results.md`` and the
+            # standalone sweep script; the note below states it, and the front end colours on it.
+            deltas.append(round(float(mine) - float(anchored), 4))
+        out.append(
+            {
+                "arm": arm,
+                "n": len(deltas),
+                "mean_delta": round(sum(deltas) / len(deltas), 4) if deltas else None,
+                "deltas": deltas,
+                "ci95": _bootstrap_ci(deltas) if len(deltas) >= 2 else None,
+            }
+        )
+    return out
+
+
+def _bootstrap_ci(values: Sequence[float], *, seed: int = 41, resamples: int = 2000) -> Optional[List[float]]:
+    """Percentile bootstrap 95% CI of the mean.  Seeded, so the number in the paper is stable."""
+
+    import random
+
+    if len(values) < 2:
+        return None
+    rng = random.Random(seed)
+    n = len(values)
+    means = []
+    for _ in range(resamples):
+        sample = [values[rng.randrange(n)] for _ in range(n)]
+        means.append(sum(sample) / n)
+    means.sort()
+    low = means[int(0.025 * resamples)]
+    high = means[min(resamples - 1, int(0.975 * resamples))]
+    return [round(low, 4), round(high, 4)]
