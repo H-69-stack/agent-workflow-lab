@@ -34,7 +34,7 @@ executor 只解析 `{{...}}` 绑定——不在图里的参数，导出的工作
 ## 2. 必须报告的第一条负结果：锚定信用没有赢
 
 17 个"空间非平坦且可解"的任务 × 4 臂，`budget=60`、`max_rounds=400`、`max_candidates=64`、
-`seed=41`（`_sweep_publish.py`，697.5s 真实执行；分析见 `_sweep_analyse.py`）。
+`seed=41`（`python -m scripts.arm_sweep`，697.5s 真实执行；分析见 `python -m scripts.arm_analyse`）。
 指标是 **cost-to-first-correct**：在第一次拿到可验证正确结论之前烧掉多少预算。
 
 | 臂 | 命中 | 命中率 | 平均成本 | 中位数 | 95% CI |
@@ -107,7 +107,7 @@ anchored 的 gap 小 13%，后验分辨率粗 38%（18 vs 29 个不同值）。�
 
 ## 5. 只有 17 个任务可用于算法比较，且必须报这个数
 
-37 个带 label 任务在带宽轴下的分层（`_axis_ceiling.py` → `_axis_ceiling.json`）：
+37 个带 label 任务在带宽轴下的分层（`python -m scripts.space_ceiling` → `workspace/research/space_ceiling.json`）：
 
 | 类别 | 数量 | 说明 |
 |---|---|---|
@@ -136,12 +136,15 @@ python -m tests.check_search          # 快速回归：四臂都能跑、结果�
 完整实验（约 12 分钟）：
 
 ```bash
-# 1. 标出空间非平坦且可解的任务（写 _axis_ceiling.json）
-python _axis_ceiling.py
+cd backend
 
-# 2. 17 任务 × 4 臂全量扫描（写 _sweep_publish.json）
-python _sweep_publish.py
+# 1. 标出空间非平坦且可解的任务（写 workspace/research/space_ceiling.json）
+#    这一步决定下一步跑哪些任务——扫描脚本不自己挑任务，否则表的分母是偶然的。
+python -m scripts.space_ceiling
 
-# 3. 汇总成表（写 _sweep_publish_summary.json）
-python _sweep_analyse.py
+# 2. 17 任务 × 4 臂全量扫描（写 workspace/research/arm_sweep.json，约 12 分钟）
+python -m scripts.arm_sweep
+
+# 3. 汇总成表（写 workspace/research/arm_sweep_summary.json）
+python -m scripts.arm_analyse
 ```

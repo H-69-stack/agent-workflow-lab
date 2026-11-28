@@ -115,6 +115,7 @@ workflow-research-lab/
 │   └── serve.py         启动入口
 ├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图，白色主题）
 ├── backend/tests/       7 个检查脚本（python -m tests.run_all）
+├── backend/scripts/     3 个复现脚本（空间上限 → 四臂扫描 → 汇总）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
 └── docs/                设计与验证记录、层级架构、S/A 方案、S/A 实测结果
 ```
@@ -359,8 +360,19 @@ npm run dev                                # http://localhost:5273
 | `tests/check_llm.py` | 封闭动作菜单是否永不出坏图、离单提议是否被拒、未配置是否 503 |
 
 `--no-llm` 可跳过唯一花钱的那项，无 key 时其余六项照跑。`check_search` 只跑 2 个任务、
-4 个臂，它是接线检查而不是实验：可发表的 17 任务表来自 `_sweep_publish.py`，数字记在
+4 个臂，它是接线检查而不是实验：可发表的 17 任务表来自 `backend/scripts/`，数字记在
 `docs/sa-results.md`。
+
+论文数字的复现路径（3 个脚本，按顺序跑，都从 `backend/` 起）：
+
+| 脚本 | 作用 | 产出 |
+|---|---|---|
+| `scripts/space_ceiling.py` | 定出哪些任务"空间非平坦且至少有一个正确候选"，**扫描脚本不自己挑任务** | `workspace/research/space_ceiling.json` |
+| `scripts/arm_sweep.py` | 17 任务 × 4 臂，预算 60 / 轮数 400（约 12 分钟） | `workspace/research/arm_sweep.json` |
+| `scripts/arm_analyse.py` | 汇总 + 配对 bootstrap CI + 消融计数 | `workspace/research/arm_sweep_summary.json` |
+
+第一步独立存在是有意的：如果扫描自己挑任务，可发表表格的分母就是偶然结果，谁也看不出
+哪些任务被排除在外。
 
 结论：
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * The experiment bench: start an M or F run, then watch it.
+ * The experiment bench: start an M, F or S/A run, then watch it.
  *
  * Two things are enforced in the UI rather than only on the server, because they are the
  * difference between a run that means something and one that does not:
@@ -11,7 +11,7 @@
  * - the task count is capped at the labelled set, because only labelled tasks can produce
  *   a label outcome — the metric the fidelity channel is built on.
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, ApiError, streamEvents, type ExperimentRow, type LadderRung, type TaskRow } from '../api'
 
@@ -67,7 +67,7 @@ const load = async () => {
     selectedLevels.value = ladder.value.map((r) => r.level_id)
     analysisPath.value = (catalog.analysis_paths?.[0]?.key as string) ?? 'fft_envelope'
     experiments.value = rows.experiments
-    if (!name.value) name.value = kind.value === 'fidelity' ? 'fidelity-run' : 'instrument-run'
+    if (!name.value) name.value = defaultName(kind.value)
     // Search runs score on the label channel, so only tasks that carry a label check are
     // offered.  Showing the whole 74 would let the user pick one the server must refuse.
     const all = await api.taskset()
@@ -80,6 +80,17 @@ const load = async () => {
 }
 
 onMounted(load)
+
+const AUTO_NAMES = ['instrument-run', 'fidelity-run', 'search-run']
+
+const defaultName = (which: 'instrument' | 'fidelity' | 'search') =>
+  which === 'search' ? 'search-run' : which === 'fidelity' ? 'fidelity-run' : 'instrument-run'
+
+// Keep the suggested experiment name in step with the channel, but never overwrite a name the
+// user typed: only an untouched auto name follows the tab.
+watch(kind, (next) => {
+  if (!name.value || AUTO_NAMES.includes(name.value)) name.value = defaultName(next)
+})
 
 const toggleLevel = (id: string) => {
   if (id === referenceLevel.value) return // the baseline is not optional
@@ -183,7 +194,8 @@ button.rung-fixed:disabled {
       <div>
         <h1>实验台</h1>
         <div class="hint">
-          两条通道：<em>M（尺子）</em>检验评测器本身是否还能测量，<em>F（保真）</em>检验在更低成本下评测结论是否仍然成立。
+          三条通道：<em>M（尺子）</em>检验评测器本身是否还能测量，<em>F（保真）</em>检验在更低成本下评测结论是否仍然成立，
+          <em>S/A（搜索）</em>在候选空间上花预算找正确工作流并比较四臂谁更快。
           每次实验的每个事件都落库，刷新页面不会丢进度。
         </div>
       </div>
@@ -195,7 +207,7 @@ button.rung-fixed:disabled {
     <div class="card">
       <div class="card-head">
         <h2>新建实验</h2>
-        <span class="caption">M / F 通道 · 真实执行，无 mock</span>
+        <span class="caption">M / F / S/A 通道 · 真实执行，无 mock</span>
       </div>
 
       <div class="row" style="margin-bottom: 12px">
@@ -265,6 +277,8 @@ button.rung-fixed:disabled {
           </button>
         </div>
         <div class="note" style="margin-top: 8px">
+          留空单任务时，任务数上限取<em>前 N 个带 label 的任务</em>——这与论文里那 17 个「空间非平坦」
+          任务不是同一个样本，要复现 17 任务表请用 <code>_sweep_publish.py</code>。
           预算只计<em>搜索轮次</em>；标定成本每任务只测一次并单独报告。
           默认 60 / 400 是实测出来的：30 / 20 时轮数上限在所有任务上先于预算绑定，四臂花掉完全相同的预算，
           表格里四列一样的数字什么都比不出来。
@@ -274,7 +288,11 @@ button.rung-fixed:disabled {
       <div class="row" style="align-items: flex-end">
         <label class="field">
           实验名
-          <input v-model="name" placeholder="fidelity-run" style="width: 190px" />
+          <input
+            v-model="name"
+            :placeholder="kind === 'search' ? 'search-run' : 'fidelity-run'"
+            style="width: 190px"
+          />
         </label>
 
         <label class="field">
@@ -290,7 +308,7 @@ button.rung-fixed:disabled {
           </select>
         </label>
 
-        <label class="field">
+        <label v-if="kind !== 'search'" class="field">
           分析路径
           <select v-model="analysisPath" style="width: 150px">
             <option value="fft_envelope">fft_envelope</option>

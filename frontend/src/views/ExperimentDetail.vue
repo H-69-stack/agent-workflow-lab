@@ -392,8 +392,36 @@ const { host: timelineHost } = useECharts(timelineOption, 260)
 
 // ---- 6. search: arm comparison, learning curve, posteriors, credits -------------------
 
+// A single-arm run has no `comparison` block at all — it is one experiment over one arm, not a
+// tournament.  The bar chart, the metric cards and the pairing table are all written against
+// `comparison.by_arm`, so without this they render empty on a run that in fact completed fine
+// and spent 12 units.  Deriving one row from the result itself keeps one template for both
+// modes; `paired_vs_anchored` stays empty because a single arm has nothing to pair against.
+const armRows = computed(() => {
+  const comparison = searchReport.value?.comparison
+  if (comparison?.by_arm?.length) return comparison.by_arm
+  return (searchReport.value?.results ?? []).map((result) => {
+    const score = result.score ?? {}
+    return {
+      arm: result.arm,
+      n: 1,
+      hit_rate: score.first_correct_cost == null ? 0 : 1,
+      mean_cost_to_first_correct: score.first_correct_cost ?? null,
+      mean_cost: score.cost ?? result.spent,
+      total_cost: score.cost ?? result.spent,
+      correct_rate: score.selected_correct ? 1 : 0,
+      confirmed_rate: result.selected_confirmed ? 1 : 0,
+      mean_rounds: score.rounds ?? result.round_count ?? 0,
+    }
+  })
+})
+
+const pairedRows = computed(() => searchReport.value?.comparison?.paired_vs_anchored ?? [])
+
+const isComparison = computed(() => Boolean(searchReport.value?.comparison))
+
 const armOption = computed<EChartsCoreOption | null>(() => {
-  const rows = searchReport.value?.comparison?.by_arm
+  const rows = armRows.value
   if (!rows?.length) return null
   // Sorted by the metric the table is about: whoever reaches a verified correct answer
   // cheapest is leftmost. Bars are the cost; the label carries hit rate, because an arm
@@ -427,6 +455,9 @@ const armOption = computed<EChartsCoreOption | null>(() => {
     yAxis: {
       type: 'category',
       data: rows.map((row) => row.arm),
+      // Rows arrive cheapest-first, and a category axis draws index 0 at the bottom — without
+      // this the table's best arm sits in the least-read position.
+      inverse: true,
       axisLabel: { color: '#57606a', fontSize: 10.5 },
       axisLine: theme.axisLine,
       axisTick: { show: false },
@@ -914,9 +945,9 @@ const badgeClass = (value?: string | null) =>
       <div class="card">
         <div class="metric-row">
           <div class="metric">
-            <span class="label">臂 × 任务「命中」</span>
+            <span class="label">{{ isComparison ? '最快臂' : '本次臂' }}</span>
             <span class="value">
-              {{ searchReport.comparison?.by_arm?.[0]?.arm ?? '—' }}
+              {{ armRows?.[0]?.arm ?? '—' }}
             </span>
             <span class="foot">
               {{ searchReport.arms?.length ?? 0 }} 臂 × {{ searchReport.tasks?.length ?? 0 }} 任务 · 预算
@@ -924,20 +955,20 @@ const badgeClass = (value?: string | null) =>
             </span>
           </div>
           <div class="metric">
-            <span class="label">最快臂成本</span>
+            <span class="label">首次命中成本</span>
             <span class="value">
-              {{ searchReport.comparison?.by_arm?.[0]?.mean_cost_to_first_correct ?? '—' }}
+              {{ armRows?.[0]?.mean_cost_to_first_correct ?? '未命中' }}
             </span>
             <span class="foot">
-              命中率 {{ Math.round((searchReport.comparison?.by_arm?.[0]?.hit_rate ?? 0) * 100) }}%
+              命中率 {{ Math.round((armRows?.[0]?.hit_rate ?? 0) * 100) }}%
             </span>
           </div>
           <div class="metric">
             <span class="label">anchored_sct</span>
             <span class="value">
-              {{ searchReport.comparison?.by_arm?.find((a) => a.arm === 'anchored_sct')?.mean_cost_to_first_correct ?? '—' }}
+              {{ armRows?.find((a) => a.arm === 'anchored_sct')?.mean_cost_to_first_correct ?? '—' }}
             </span>
-            <span class="foot">本研究的锚定信用臂</span>
+            <span class="foot">{{ isComparison ? '本研究的锚定信用臂' : '本次未跑该臂' }}</span>
           </div>
           <div class="metric">
             <span class="label">墙钟</span>
@@ -949,7 +980,7 @@ const badgeClass = (value?: string | null) =>
 
       <div class="card">
         <div class="card-head">
-          <h2>四臂：首次可验证正确之前的成本</h2>
+          <h2>{{ isComparison ? '四臂：首次可验证正确之前的成本' : '本次臂：首次可验证正确之前的成本' }}</h2>
           <span class="caption">红=命中率不足 100%，该臂根本没有可比的成本，不是“更便宜”</span>
         </div>
         <div ref="armHost" class="chart"></div>
@@ -958,7 +989,9 @@ const badgeClass = (value?: string | null) =>
         </div>
       </div>
 
-      <div class="card">
+      <!-- A single-arm run has nothing to pair against; showing an empty table with headers
+           reads as "no data yet" when the truth is "this run never had a comparison". -->
+      <div v-if="isComparison" class="card">
         <div class="card-head">
           <h2>配对差值 vs anchored_sct</h2>
           <span class="caption">只在双方都命中的任务上配对；负值表示对方更省</span>
@@ -975,7 +1008,7 @@ const badgeClass = (value?: string | null) =>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="pair in searchReport.comparison?.paired_vs_anchored ?? []" :key="pair.arm">
+              <tr v-for="pair in pairedRows" :key="pair.arm">
                 <td class="mono">{{ pair.arm }}</td>
                 <td class="num">{{ pair.n }}</td>
                 <td class="num">{{ pair.mean_delta ?? '—' }}</td>

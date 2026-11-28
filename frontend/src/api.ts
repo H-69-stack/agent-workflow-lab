@@ -147,7 +147,10 @@ export interface SearchResult {
   spent: number
   calibration_cost: number
   stop_reason: string
-  rounds: SearchRoundRow[]
+  // The aggregate report omits the per-round arrays on purpose: the whole point of the split is
+  // that a 17-task four-arm run has ~11k rounds and must not ride along on the list payload.
+  // Per-round data comes from /search/rounds.
+  round_count: number
   posteriors: {
     candidate_id: string
     mean: number
@@ -171,7 +174,6 @@ export interface SearchResult {
   exploration: number
   credit_mode: string
   score: SearchScore
-  learning_curve: LearningPoint[]
 }
 
 export interface SearchSummary {
