@@ -79,12 +79,13 @@ workflow-research-lab/
 │   ├── export.py        导出成主系统工作流 JSON + 契约校验
 │   ├── llm.py           同济端点客户端（重试、账本、永不回显 key）
 │   ├── llm_mutation.py  封闭动作菜单 + 模型提议校验（模型不写图）
+│   ├── security.py      鉴权 / 限流 / 审计（三件套，默认开放）
 │   ├── app.py           FastAPI，30 条路由，含 SSE
 │   └── serve.py         启动入口
-├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图）
+├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图，白色主题）
 ├── backend/tests/       6 个检查脚本（python -m tests.run_all）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
-└── docs/                设计与验证记录
+└── docs/                设计与验证记录、层级架构、S/A 方案
 ```
 
 ### 为什么能力层要重实现而不是 import 主系统
@@ -263,6 +264,9 @@ npm run dev                                # http://localhost:5273
 | `WRL_LLM_API_KEY` | 空 | 同济 key；也可以写进 `.env`（见 §12） |
 | `WRL_LLM_MODEL` | `DeepSeek-V4.1-Flash` | 模型 id，**大小写敏感** |
 | `WRL_LLM_BASE_URL` | `https://agi.tongji.edu.cn/v1` | 端点 |
+| `WRL_AUTH_TOKEN` | 空（开放模式） | 填了即为 token 模式，给别人访问时必填 |
+| `WRL_CORS_ORIGINS` | 两个前端端口 | 逗号分隔的 CORS 白名单 |
+| `WRL_RATE_LIMIT_PER_MINUTE` | `600` | per-IP 滑动窗口限流，0/负钳到 1 |
 
 进程环境变量优先于 `.env` 文件。变量名刻意与主系统的 `LLM_*` 不同：两个系统常在同一 shell 里
 启动，同名会被互相覆盖。
@@ -333,6 +337,7 @@ npm run dev                                # http://localhost:5273
 - **S（空间）与 A（算法）通道**：`POST /api/experiments/search` 返回 501，并说明接口形状
   `f(候选空间, 保真阶梯, 预算) -> (选中候选, 观测, 决策序列)`。`candidates.mutate()` 已提供
   三种结构邻居（删节点 / 插 `spectral_peak_pick` / 改接 FFT 直连诊断），是给下一步留的接口。
+  **完整方案见 `docs/sa-roadmap.md`**（四臂对比、锚定学分、实现顺序、必须继承的纪律）。
 - **多保真联合分析**：现在一次实验扫一条阶梯，尚未做"不同候选 × 不同保真"的联合表。
 - **分类器重训**：量具就是量具，重训会让历史实验不可比。
 - **模型提议尚未进入实验循环**：`POST /api/llm/mutations` 只回答"模型在这里会做什么"，
@@ -349,9 +354,12 @@ npm run dev                                # http://localhost:5273
 - **`bearing_characteristic_frequencies` 与 `spectral_peak_pick` 在主系统没有 skill 对偶**
   （前者是 `core/phm_methods/diagnosis.py` 里的 method，后者根本不存在）。
   导出时它们被剔除并记入 `unmapped`——这是诚实的做法，不是 bug。
-- **日志**：主系统曾经出现过单个 JSONL 涨到 18 GB 的问题。本系统的事件全部进 SQLite 行，
-  没有 append-only 大文件，但**尚未实现事件表的自动清理**。
-- `ExperimentDetail` 的构建产物 1.1 MB（echarts 全量引入），有 chunk 大小警告，无功能影响。
+- **日志**：事件全部进 SQLite 行（不是 append-only 大文件），且实验终态后自动裁剪到
+  最新 20000 行（`store.prune_events`），已回应主系统 18 GB JSONL 的教训。
+- `ExperimentDetail` 构建产物已从 1.1 MB 降到约 625 KB（ECharts 按需引入），仍超 500 KB
+  阈值、有 chunk 警告，无功能影响。
+- **限流是进程内的**：`WRL_RATE_LIMIT_PER_MINUTE` 只在单 worker 内生效，多 worker 部署
+  需要前置代理（如 nginx）限流；README 已明示它不替代前置代理。
 
 ---
 
@@ -368,3 +376,17 @@ npm run dev                                # http://localhost:5273
 
 **不 import 主系统任何业务代码**（验证脚本除外，且那段只在临时目录里操作）。
 主系统路径不存在时，本系统仍能启动，只是导出校验与量具会报不可用。
+
+---
+
+## 12. 架构与安全（本次优化的增量）
+
+- **层级架构**：四层（能力层 → 适配层/领域层 → 应用层 → 展示层），依赖只允许从上往下，
+  主系统只出现在只读适配层。完整说明见 `docs/architecture.md`。
+- **各自的数据的库**：本系统有独立的 `workspace/lab.db`（六表），不共享主系统的
+  `phm_tasks.db`；量具与任务集只读、不复制。数据分层表见 `docs/architecture.md` §2。
+- **安全三件套**：鉴权（bearer token，`/api/health` 豁免）、限流（per-IP 滑动窗口）、
+  审计（写请求 + 拒绝落 `audit_log`）。默认开放模式，`WRL_AUTH_TOKEN` 填了即收紧。
+  审计查询 `GET /api/audit`。详见 `backend/lab/security.py`。
+- **白色主题**：前端主色调已从深色改为白色卡片式（GitHub 低对比中性色 + 语义色）。
+  色板唯一来源是 `styles.css` 的 `:root` 变量 + `useECharts.ts` 的 `theme`/`palette`。

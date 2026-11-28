@@ -1,19 +1,22 @@
 :root {
-  --bg: #0f1216;
-  --bg-soft: #161b22;
-  --bg-card: #1b222c;
-  --border: #2a3341;
-  --border-soft: #222a35;
-  --text: #e6edf3;
-  --text-dim: #9aa7b6;
-  --text-faint: #6b7885;
-  --accent: #4a9eff;
-  --accent-soft: rgba(74, 158, 255, 0.14);
-  --good: #3fb950;
-  --warn: #d29922;
-  --bad: #f85149;
-  --ref: #a371f7;
+  /* White, card-based research dashboard.  The palette borrows GitHub's low-contrast
+     neutrals and semantic accents because they are tuned for dense data UI readability. */
+  --bg: #f6f8fa;
+  --bg-soft: #ffffff;
+  --bg-card: #ffffff;
+  --border: #d0d7de;
+  --border-soft: #e8ecf0;
+  --text: #1f2328;
+  --text-dim: #57606a;
+  --text-faint: #8c959f;
+  --accent: #0969da;
+  --accent-soft: rgba(9, 105, 218, 0.08);
+  --good: #1a7f37;
+  --warn: #9a6700;
+  --bad: #cf222e;
+  --ref: #8250df;
   --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+  --shadow: 0 1px 2px rgba(31, 35, 40, 0.04);
 }
 
 * {
@@ -125,7 +128,7 @@ code,
 }
 
 .nav a:hover {
-  background: var(--bg-card);
+  background: var(--bg);
   color: var(--text);
   text-decoration: none;
 }
@@ -178,9 +181,10 @@ code,
 
 .card {
   background: var(--bg-card);
-  border: 1px solid var(--border-soft);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 14px 16px;
+  box-shadow: var(--shadow);
 }
 
 .card + .card {
@@ -247,17 +251,17 @@ button:disabled {
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #06121f;
+  color: #ffffff;
   font-weight: 600;
 }
 
 button.primary:hover:not(:disabled) {
-  background: #62aeff;
+  background: #0b7ae0;
 }
 
 button.danger:hover:not(:disabled) {
   border-color: var(--bad);
-  background: rgba(248, 81, 73, 0.12);
+  background: rgba(207, 34, 46, 0.08);
 }
 
 input,
@@ -267,7 +271,7 @@ select {
   padding: 5px 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: #ffffff;
   color: var(--text);
   outline: none;
 }
@@ -275,6 +279,7 @@ select {
 input:focus,
 select:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(9, 105, 218, 0.12);
 }
 
 label.field {
@@ -325,7 +330,7 @@ tr:last-child td {
 }
 
 tbody tr:hover {
-  background: rgba(255, 255, 255, 0.022);
+  background: rgba(9, 105, 218, 0.03);
 }
 
 td.num,
@@ -352,29 +357,29 @@ th.num {
 .badge.completed,
 .badge.ok {
   color: var(--good);
-  border-color: rgba(63, 185, 80, 0.4);
-  background: rgba(63, 185, 80, 0.1);
+  border-color: rgba(26, 127, 55, 0.4);
+  background: rgba(26, 127, 55, 0.08);
 }
 
 .badge.fail,
 .badge.failed,
 .badge.bad {
   color: var(--bad);
-  border-color: rgba(248, 81, 73, 0.4);
-  background: rgba(248, 81, 73, 0.1);
+  border-color: rgba(207, 34, 46, 0.4);
+  background: rgba(207, 34, 46, 0.08);
 }
 
 .badge.blocked,
 .badge.warning,
 .badge.queued {
   color: var(--warn);
-  border-color: rgba(210, 153, 34, 0.4);
-  background: rgba(210, 153, 34, 0.1);
+  border-color: rgba(154, 103, 0, 0.4);
+  background: rgba(154, 103, 0, 0.08);
 }
 
 .badge.running {
   color: var(--accent);
-  border-color: rgba(74, 158, 255, 0.4);
+  border-color: rgba(9, 105, 218, 0.4);
   background: var(--accent-soft);
 }
 
@@ -384,8 +389,8 @@ th.num {
 
 .badge.ref {
   color: var(--ref);
-  border-color: rgba(163, 113, 247, 0.45);
-  background: rgba(163, 113, 247, 0.12);
+  border-color: rgba(130, 80, 223, 0.45);
+  background: rgba(130, 80, 223, 0.1);
 }
 
 .badge.info {
@@ -437,9 +442,9 @@ th.num {
 }
 
 .error-box {
-  border: 1px solid rgba(248, 81, 73, 0.4);
-  background: rgba(248, 81, 73, 0.08);
-  color: #ffb3ad;
+  border: 1px solid rgba(207, 34, 46, 0.4);
+  background: rgba(207, 34, 46, 0.06);
+  color: var(--bad);
   border-radius: 7px;
   padding: 10px 13px;
   font-size: 12.5px;

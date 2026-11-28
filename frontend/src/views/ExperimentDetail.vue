@@ -8,7 +8,7 @@
  * first table still has the headline; a reader who continues can audit it.
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { EChartsOption } from 'echarts'
+import type { EChartsCoreOption } from 'echarts/core'
 import { api, streamEvents, type ExperimentRow, type FidelityTable, type RungReport } from '../api'
 import { useECharts, theme, palette } from '../useECharts'
 
@@ -77,7 +77,7 @@ const ladderNote = 'F2（跳过解调，0.45×）比 F3（粗化频带，0.70×�
 
 // ---- 1. rho by rung + flip rate ------------------------------------------------------
 
-const rhoOption = computed<EChartsOption | null>(() => {
+const rhoOption = computed<EChartsCoreOption | null>(() => {
   const rungs = fidelity.value?.rungs
   if (!rungs?.length) return null
   return {
@@ -88,7 +88,7 @@ const rhoOption = computed<EChartsOption | null>(() => {
     xAxis: {
       type: 'category',
       data: rungs.map(shortName),
-      axisLabel: { color: '#9aa7b6', fontSize: 10.5, interval: 0, rotate: rungs.length > 4 ? 16 : 0 },
+      axisLabel: { color: '#57606a', fontSize: 10.5, interval: 0, rotate: rungs.length > 4 ? 16 : 0 },
       axisLine: theme.axisLine,
       axisTick: { show: false },
     },
@@ -97,8 +97,8 @@ const rhoOption = computed<EChartsOption | null>(() => {
       min: -1,
       max: 1,
       name: 'Spearman rho',
-      nameTextStyle: { color: '#6b7885', fontSize: 10 },
-      axisLabel: { color: '#9aa7b6' },
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
       axisLine: theme.axisLine,
     },
@@ -114,8 +114,8 @@ const rhoOption = computed<EChartsOption | null>(() => {
         markLine: {
           silent: true,
           symbol: 'none',
-          lineStyle: { color: '#6b7885', type: 'dashed', width: 1 },
-          data: [{ yAxis: 0.8, label: { formatter: 'F 闸门 rho>=0.8', color: '#6b7885', fontSize: 10 } }],
+          lineStyle: { color: '#8c959f', type: 'dashed', width: 1 },
+          data: [{ yAxis: 0.8, label: { formatter: 'F 闸门 rho>=0.8', color: '#8c959f', fontSize: 10 } }],
         },
       },
       {
@@ -134,7 +134,7 @@ const { host: rhoHost } = useECharts(rhoOption, 300)
 
 // ---- 2. pairwise flip matrix ---------------------------------------------------------
 
-const matrixOption = computed<EChartsOption | null>(() => {
+const matrixOption = computed<EChartsCoreOption | null>(() => {
   const matrix = fidelity.value?.flip_matrix
   if (!matrix?.levels?.length) return null
   const labels = matrix.levels
@@ -153,13 +153,13 @@ const matrixOption = computed<EChartsOption | null>(() => {
     xAxis: {
       type: 'category',
       data: labels,
-      axisLabel: { color: '#9aa7b6', fontSize: 10.5 },
+      axisLabel: { color: '#57606a', fontSize: 10.5 },
       axisLine: theme.axisLine,
     },
     yAxis: {
       type: 'category',
       data: labels,
-      axisLabel: { color: '#9aa7b6', fontSize: 10.5 },
+      axisLabel: { color: '#57606a', fontSize: 10.5 },
       axisLine: theme.axisLine,
     },
     visualMap: {
@@ -171,8 +171,8 @@ const matrixOption = computed<EChartsOption | null>(() => {
       bottom: 6,
       itemWidth: 11,
       itemHeight: 80,
-      textStyle: { color: '#6b7885', fontSize: 10 },
-      inRange: { color: ['#12241a', '#3fb950', '#d29922', '#f85149'] },
+      textStyle: { color: '#8c959f', fontSize: 10 },
+      inRange: { color: ['#e6f4ea', '#1a7f37', '#9a6700', '#cf222e'] },
     },
     series: [
       {
@@ -182,10 +182,10 @@ const matrixOption = computed<EChartsOption | null>(() => {
           show: true,
           fontSize: 10,
           fontFamily: 'ui-monospace, monospace',
-          color: '#e6edf3',
+          color: '#1f2328',
           formatter: (params: any) => (params.data[2] === null ? '–' : (params.data[2] as number).toFixed(2)),
         },
-        itemStyle: { borderColor: '#0f1216', borderWidth: 2 },
+        itemStyle: { borderColor: '#ffffff', borderWidth: 2 },
       },
     ],
   }
@@ -195,7 +195,7 @@ const { host: matrixHost } = useECharts(matrixOption, 320)
 
 // ---- 3. cost vs accuracy -------------------------------------------------------------
 
-const costOption = computed<EChartsOption | null>(() => {
+const costOption = computed<EChartsCoreOption | null>(() => {
   const rungs = fidelity.value?.rungs
   if (!rungs?.length) return null
   return {
@@ -210,8 +210,8 @@ const costOption = computed<EChartsOption | null>(() => {
     xAxis: {
       type: 'value',
       name: '估计成本（×）',
-      nameTextStyle: { color: '#6b7885', fontSize: 10 },
-      axisLabel: { color: '#9aa7b6' },
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
       axisLine: theme.axisLine,
     },
@@ -220,8 +220,8 @@ const costOption = computed<EChartsOption | null>(() => {
       name: 'label 准确率',
       min: 0,
       max: 1,
-      nameTextStyle: { color: '#6b7885', fontSize: 10 },
-      axisLabel: { color: '#9aa7b6' },
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
       axisLine: theme.axisLine,
     },
@@ -231,13 +231,13 @@ const costOption = computed<EChartsOption | null>(() => {
         symbolSize: 15,
         data: rungs.map((rung) => ({
           value: [rung.estimated_cost, rung.accuracy],
-          itemStyle: { color: rungColour(rung), borderColor: '#0f1216', borderWidth: 1 },
+          itemStyle: { color: rungColour(rung), borderColor: '#ffffff', borderWidth: 1 },
         })),
         label: {
           show: true,
           position: 'top',
           formatter: (params: any) => rungs[params.dataIndex].level_id,
-          color: '#9aa7b6',
+          color: '#57606a',
           fontSize: 10.5,
         },
       },
@@ -249,7 +249,7 @@ const { host: costHost } = useECharts(costOption, 300)
 
 // ---- 4. per-task utility ------------------------------------------------------------
 
-const perTaskOption = computed<EChartsOption | null>(() => {
+const perTaskOption = computed<EChartsCoreOption | null>(() => {
   if (!observations.value.length) return null
   const levels = fidelity.value?.level_id_order ?? []
   const byLevel = levels.map((level) =>
@@ -264,15 +264,15 @@ const perTaskOption = computed<EChartsOption | null>(() => {
     xAxis: {
       type: 'category',
       data: levels,
-      axisLabel: { color: '#9aa7b6' },
+      axisLabel: { color: '#57606a' },
       axisLine: theme.axisLine,
       axisTick: { show: false },
     },
     yAxis: {
       type: 'value',
       name: 'utility（×100）',
-      nameTextStyle: { color: '#6b7885', fontSize: 10 },
-      axisLabel: { color: '#9aa7b6' },
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
       axisLine: theme.axisLine,
     },
@@ -292,7 +292,7 @@ const perTaskOption = computed<EChartsOption | null>(() => {
           }
           return [sorted[0], quantile(0.25), quantile(0.5), quantile(0.75), sorted[sorted.length - 1]]
         }),
-        itemStyle: { color: 'rgba(74,158,255,0.16)', borderColor: palette.accent },
+        itemStyle: { color: 'rgba(9, 105, 218, 0.12)', borderColor: palette.accent },
       },
     ],
   }
@@ -302,7 +302,7 @@ const { host: perTaskHost } = useECharts(perTaskOption, 280)
 
 // ---- 5. event types ------------------------------------------------------------------
 
-const timelineOption = computed<EChartsOption | null>(() => {
+const timelineOption = computed<EChartsCoreOption | null>(() => {
   if (!events.value.length) return null
   const countByType = new Map<string, number>()
   events.value.forEach((event) => countByType.set(event.type, (countByType.get(event.type) ?? 0) + 1))
@@ -314,15 +314,15 @@ const timelineOption = computed<EChartsOption | null>(() => {
     xAxis: {
       type: 'value',
       name: '事件数',
-      nameTextStyle: { color: '#6b7885', fontSize: 10 },
-      axisLabel: { color: '#9aa7b6' },
+      nameTextStyle: { color: '#8c959f', fontSize: 10 },
+      axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
       axisLine: theme.axisLine,
     },
     yAxis: {
       type: 'category',
       data: types,
-      axisLabel: { color: '#9aa7b6', fontSize: 10.5 },
+      axisLabel: { color: '#57606a', fontSize: 10.5 },
       axisLine: theme.axisLine,
       axisTick: { show: false },
     },

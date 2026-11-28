@@ -9,13 +9,41 @@
  * - Resizing is driven by ResizeObserver rather than window resize: these charts sit in a
  *   scrolling column whose width changes when a panel appears, and a chart that only
  *   listens to the window ends up rendered at a stale width.
+ *
+ * The import list is explicit (``echarts/core`` + only the charts/components the views
+ * actually use) so the 1.1 MB ``ExperimentDetail`` chunk is not shipped for charts we never
+ * render.  Adding a new chart type means registering it here.
  */
 import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { BarChart, BoxplotChart, HeatmapChart, LineChart, ScatterChart } from 'echarts/charts'
+import {
+  GridComponent,
+  LegendComponent,
+  MarkLineComponent,
+  TooltipComponent,
+  VisualMapComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { ECharts, EChartsCoreOption } from 'echarts/core'
 
-export function useECharts(option: Ref<echarts.EChartsOption | null>, height = 280) {
+echarts.use([
+  BarChart,
+  BoxplotChart,
+  HeatmapChart,
+  LineChart,
+  ScatterChart,
+  GridComponent,
+  LegendComponent,
+  MarkLineComponent,
+  TooltipComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+])
+
+export function useECharts(option: Ref<EChartsCoreOption | null>, height = 280) {
   const host = ref<HTMLElement | null>(null)
-  let chart: echarts.ECharts | null = null
+  let chart: ECharts | null = null
   let observer: ResizeObserver | null = null
 
   const disposeChart = () => {
@@ -40,7 +68,7 @@ export function useECharts(option: Ref<echarts.EChartsOption | null>, height = 2
         return
       }
       if (chart) return
-      chart = echarts.init(element, 'dark', { renderer: 'canvas' })
+      chart = echarts.init(element, undefined, { renderer: 'canvas' })
       element.style.height = `${height}px`
       observer = new ResizeObserver(() => chart?.resize())
       observer.observe(element)
@@ -56,26 +84,26 @@ export function useECharts(option: Ref<echarts.EChartsOption | null>, height = 2
   return { host }
 }
 
-/** Shared dark theme fragment, so every chart agrees on grid, axis and tooltip styling. */
+/** Shared light theme fragment, so every chart agrees on grid, axis and tooltip styling. */
 export const theme = {
   backgroundColor: 'transparent',
-  textStyle: { color: '#9aa7b6', fontSize: 11 },
+  textStyle: { color: '#57606a', fontSize: 11 },
   grid: { left: 52, right: 22, top: 32, bottom: 42, containLabel: true },
-  axisLine: { lineStyle: { color: '#2a3341' } },
-  splitLine: { lineStyle: { color: '#222a35' } },
+  axisLine: { lineStyle: { color: '#d0d7de' } },
+  splitLine: { lineStyle: { color: '#e8ecf0' } },
   tooltip: {
-    backgroundColor: '#1b222c',
-    borderColor: '#2a3341',
-    textStyle: { color: '#e6edf3', fontSize: 12 },
+    backgroundColor: '#ffffff',
+    borderColor: '#d0d7de',
+    textStyle: { color: '#1f2328', fontSize: 12 },
   },
-  legend: { textStyle: { color: '#9aa7b6', fontSize: 11 }, icon: 'roundRect', itemHeight: 8 },
+  legend: { textStyle: { color: '#57606a', fontSize: 11 }, icon: 'roundRect', itemHeight: 8 },
 }
 
 export const palette = {
-  accent: '#4a9eff',
-  good: '#3fb950',
-  warn: '#d29922',
-  bad: '#f85149',
-  ref: '#a371f7',
-  dim: '#6b7885',
+  accent: '#0969da',
+  good: '#1a7f37',
+  warn: '#9a6700',
+  bad: '#cf222e',
+  ref: '#8250df',
+  dim: '#8c959f',
 }

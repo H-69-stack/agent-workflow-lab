@@ -101,6 +101,10 @@ class ExperimentRunner:
         summary["wall_seconds"] = elapsed
         self.emit("experiment.completed", summary=summary)
         self.store.set_status(self.experiment_id, "completed", summary=summary)
+        # Bound the event journal once the run is terminal: the newest rows are the only
+        # ones a replay UI reads, and an unbounded journal is a disk-exhaustion bug (the
+        # main system produced multi-GB logs this way).
+        self.store.prune_events(self.experiment_id, keep=20000)
         return summary
 
 

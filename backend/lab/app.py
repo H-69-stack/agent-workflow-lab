@@ -19,15 +19,17 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
 
 from . import candidates as candidate_mod
 from . import experiments as exp_mod
 from . import export as export_mod
-from . import fidelity, registry, taskset
+from . import fidelity, registry, security, taskset
 from . import llm as llm_mod
 from . import llm_mutation as llm_mutation_mod
 from .config import settings
@@ -39,13 +41,15 @@ app = FastAPI(
     version="0.1.0",
 )
 
-# The front end runs on Vite's dev port; both are local, and there is no auth to protect.
+# CORS is converged to the origins the frontend actually serves from.  When a deployment
+# needs a different origin, set WRL_CORS_ORIGINS (comma-separated); the wildcard is gone
+# because a token-protected API must not answer browsers from arbitrary origins.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=list(security.config.cors_origins),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 _settings = settings
@@ -55,6 +59,96 @@ _store = Store(_settings.db_path)
 
 def store() -> Store:
     return _store
+
+
+# Wire the audit sink so security.audit() lands in the database.  Done here (not in
+# security's module body) so tests can build their own store before audit is used.
+security.bind_audit(
+    lambda entry: _store.append_audit(
+        method=entry["method"],
+        path=entry["path"],
+        client_ip=entry.get("client_ip"),
+        auth=entry["auth"],
+        outcome=entry["outcome"],
+        detail=entry.get("detail"),
+    )
+)
+
+
+class _SecurityMiddleware(BaseHTTPMiddleware):
+    """Auth + rate limit + audit, applied before routing.
+
+    ``/api/health`` is exempt from auth (load balancers probe it) but still rate-limited.
+    Every mutating request is audited; refusals are audited too, because "who kept trying
+    the wrong token" is exactly the record an incident review needs.
+    """
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        client_ip = request.client.host if request.client else None
+        path = request.url.path
+        method = request.method
+
+        if not path.startswith("/api/"):
+            return await call_next(request)
+
+        # Rate limit first: an unauthenticated burst should be stopped before it reaches
+        # anything expensive, and the refusal itself is audited.
+        if not security.limiter.allow(client_ip or "unknown"):
+            security.audit(
+                {
+                    "method": method,
+                    "path": path,
+                    "client_ip": client_ip,
+                    "auth": "open" if not security.config.auth_enabled else "token",
+                    "outcome": "rate_limited",
+                }
+            )
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "请求过于频繁，请稍后再试。"},
+            )
+
+        provided = request.headers.get("Authorization", "")
+        if provided.lower().startswith("bearer "):
+            provided = provided[7:].strip()
+
+        if path != "/api/health" and not security.check_token(provided):
+            security.audit(
+                {
+                    "method": method,
+                    "path": path,
+                    "client_ip": client_ip,
+                    "auth": "denied",
+                    "outcome": "denied",
+                    "detail": "missing or invalid bearer token",
+                }
+            )
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "未授权：缺少或无效的访问令牌。"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        response = await call_next(request)
+
+        # Audit mutating requests (and refusals), not reads: a read log would dominate the
+        # table and carry no mutation risk.  ``outcome`` reflects the status we actually
+        # returned so "denied" vs "failed" is recoverable.
+        if method in ("POST", "PUT", "DELETE"):
+            outcome = "ok" if response.status_code < 400 else "error"
+            security.audit(
+                {
+                    "method": method,
+                    "path": path,
+                    "client_ip": client_ip,
+                    "auth": "token" if security.config.auth_enabled else "open",
+                    "outcome": outcome,
+                }
+            )
+        return response
+
+
+app.add_middleware(_SecurityMiddleware)
 
 
 # --------------------------------------------------------------------------------------
@@ -87,6 +181,8 @@ def status() -> Dict[str, Any]:
         for key, value in llm_mod.client().describe().items()
         if key not in ("ledger",)
     }
+    # Security posture (mode, CORS origins, rate limit) — never the token itself.
+    payload["security"] = security.describe()
     return payload
 
 
@@ -617,3 +713,14 @@ def delete_artifact(artifact_id: str) -> Dict[str, Any]:
     if not _store.delete_artifact(artifact_id):
         raise HTTPException(status_code=404, detail=f"unknown artifact {artifact_id}")
     return {"deleted": artifact_id}
+
+
+# --------------------------------------------------------------------------------------
+# Audit (read-only; the security middleware writes these rows)
+# --------------------------------------------------------------------------------------
+
+
+@app.get("/api/audit")
+def list_audit(limit: int = Query(200, ge=1, le=2000)) -> Dict[str, Any]:
+    """Recent mutating requests and refusals, newest first."""
+    return {"entries": _store.list_audit(limit=limit)}

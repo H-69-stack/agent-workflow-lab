@@ -188,7 +188,7 @@ const depthHistogram = computed(() => {
                 :style="{
                   cursor: 'pointer',
                   background:
-                    selected?.candidate_id === candidate.candidate_id ? 'rgba(74,158,255,0.08)' : undefined,
+                    selected?.candidate_id === candidate.candidate_id ? 'rgba(9, 105, 218, 0.06)' : undefined,
                 }"
                 @click="selected = candidate"
               >

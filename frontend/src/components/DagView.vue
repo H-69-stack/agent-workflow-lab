@@ -83,7 +83,7 @@ const statusOf = (node: GraphNodeDTO) => {
 }
 
 const colourOf = (state: string) =>
-  state === 'exportable' ? '#3fb950' : state === 'no-counterpart' ? '#d29922' : '#4a9eff'
+  state === 'exportable' ? '#1a7f37' : state === 'no-counterpart' ? '#9a6700' : '#0969da'
 
 const curve = (from: Laid, to: Laid) => {
   const x1 = from.x + WIDTH
@@ -100,7 +100,7 @@ const curve = (from: Laid, to: Laid) => {
     <svg :width="layout.width" :height="layout.height" class="dag">
       <defs>
         <marker id="dag-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3.2" orient="auto">
-          <path d="M0,0 L0,6.4 L7,3.2 z" fill="#3d4a5c" />
+          <path d="M0,0 L0,6.4 L7,3.2 z" fill="#d0d7de" />
         </marker>
       </defs>
 
@@ -109,7 +109,7 @@ const curve = (from: Laid, to: Laid) => {
         :key="`l${i}`"
         :d="curve(link.from, link.to)"
         fill="none"
-        stroke="#3d4a5c"
+        stroke="#d0d7de"
         stroke-width="1.4"
         marker-end="url(#dag-arrow)"
       />
@@ -119,25 +119,25 @@ const curve = (from: Laid, to: Laid) => {
           :width="WIDTH"
           :height="HEIGHT"
           rx="7"
-          fill="#1b222c"
+          fill="#ffffff"
           :stroke="colourOf(statusOf(item.node))"
           stroke-width="1.3"
         />
         <rect :width="3.5" :height="HEIGHT" :fill="colourOf(statusOf(item.node))" rx="1.5" />
-        <text x="13" y="20" fill="#e6edf3" font-size="12" font-weight="600">
+        <text x="13" y="20" fill="#1f2328" font-size="12" font-weight="600">
           {{ item.node.node_id }} · {{ item.node.agent.replace('Agent', '') }}
         </text>
-        <text x="13" y="37" fill="#9aa7b6" font-size="11" font-family="monospace">
+        <text x="13" y="37" fill="#57606a" font-size="11" font-family="monospace">
           {{ item.node.skill.length > 26 ? item.node.skill.slice(0, 25) + '…' : item.node.skill }}
         </text>
-        <text x="13" y="53" fill="#6b7885" font-size="10" font-family="monospace">
+        <text x="13" y="53" fill="#8c959f" font-size="10" font-family="monospace">
           → {{ item.node.output_key }}
         </text>
         <text
           v-if="item.node.tools?.length"
           x="13"
           y="66"
-          fill="#4a9eff"
+          fill="#0969da"
           font-size="9.5"
           font-family="monospace"
         >
@@ -147,8 +147,8 @@ const curve = (from: Laid, to: Laid) => {
     </svg>
 
     <div class="legend">
-      <span><i style="background: #3fb950"></i>可回插（主系统有对等技能）</span>
-      <span><i style="background: #d29922"></i>无对等技能（导出时剔除/融合）</span>
+      <span><i style="background: #1a7f37"></i>可回插（主系统有对等技能）</span>
+      <span><i style="background: #9a6700"></i>无对等技能（导出时剔除/融合）</span>
     </div>
   </div>
 </template>

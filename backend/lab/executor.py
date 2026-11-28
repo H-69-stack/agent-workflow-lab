@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -33,6 +34,22 @@ class ExecutionError(RuntimeError):
     def __init__(self, node_id: str, message: str) -> None:
         super().__init__(message)
         self.node_id = node_id
+
+
+# --------------------------------------------------------------------------- signal cache
+
+@lru_cache(maxsize=128)
+def _load_signal(path: str) -> np.ndarray:
+    """Load a task's waveform once per process, keyed by path.
+
+    The F channel runs 37 tasks x 6 rungs, and each execution previously re-read the same
+    ``.npy`` from disk.  That is pure I/O waste: the waveform is immutable reference data,
+    so a per-process LRU is correct (never stale) and cheap (~35 MB for the whole 74-task
+    set).  ``np.load`` returns a memmap for arrays saved with ``allow_pickle=False``; we
+    copy into a plain array so the cache owns the bytes rather than an open file handle.
+    """
+    loaded = np.load(path)
+    return np.asarray(loaded, dtype=np.float64)
 
 
 # --------------------------------------------------------------------------- input binding
@@ -99,7 +116,7 @@ def execute(
             "wall_seconds": 0.0,
         }
 
-    signal = np.load(task["signal_file"])
+    signal = _load_signal(task["signal_file"])
     scope: Dict[str, Any] = {
         "inputs": {
             "signal": signal,
@@ -271,9 +288,9 @@ def _small(values: Any, limit: int = 4096) -> Any:
     if array.ndim != 1:
         return array.tolist() if array.size < limit else None
     if array.size <= limit:
-        return [round(float(v), 6) for v in array.tolist()]
+        return np.round(array.astype(np.float64), 6).tolist()
     stride = int(np.ceil(array.size / limit))
-    return [round(float(v), 6) for v in array[::stride].tolist()]
+    return np.round(array[::stride].astype(np.float64), 6).tolist()
 
 
 # --------------------------------------------------------------------------- one evaluation

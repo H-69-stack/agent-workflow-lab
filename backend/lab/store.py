@@ -80,6 +80,18 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at    TEXT NOT NULL,
     payload       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    method       TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    client_ip    TEXT,
+    auth         TEXT NOT NULL,
+    outcome      TEXT NOT NULL,
+    detail       TEXT
+);
+CREATE INDEX IF NOT EXISTS audit_by_time ON audit_log(created_at);
 """
 
 
@@ -322,3 +334,52 @@ class Store:
         with self._connect() as conn:
             cursor = conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
         return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------ audit
+
+    def append_audit(
+        self,
+        *,
+        method: str,
+        path: str,
+        client_ip: Optional[str],
+        auth: str,
+        outcome: str,
+        detail: str = None,
+    ) -> int:
+        """One audit row.  ``outcome`` is ``ok``/``denied``/``rate_limited``/``error``."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO audit_log (created_at, method, path, client_ip, auth, outcome, detail)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (_now(), method, path, client_ip, auth, outcome, detail),
+            )
+        return int(cursor.lastrowid)
+
+    def list_audit(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_events(self, experiment_id: str, *, keep: int = 20000) -> int:
+        """Drop the oldest events of one experiment, keeping the newest ``keep``.
+
+        Events are an append-only journal, but an unbounded journal is a disk-exhaustion
+        bug (the main system produced multi-GB logs this way).  The newest ``keep`` rows
+        are the ones a replay UI needs; older rows are summarised into the experiment
+        summary by the time a run is that long.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT seq FROM events WHERE experiment_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                (experiment_id, keep),
+            ).fetchone()
+            if row is None:
+                return 0
+            cutoff = int(row["seq"])
+            cursor = conn.execute(
+                "DELETE FROM events WHERE experiment_id = ? AND seq <= ?", (experiment_id, cutoff)
+            )
+        return cursor.rowcount
