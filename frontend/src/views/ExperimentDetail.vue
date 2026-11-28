@@ -210,6 +210,12 @@ const costOption = computed<EChartsCoreOption | null>(() => {
     xAxis: {
       type: 'value',
       name: '估计成本（×）',
+      // ``nameLocation: 'middle'`` + ``nameGap`` keeps the axis name inside the canvas:
+      // as an end-of-axis label it collided with the last tick label and got clipped.
+      nameLocation: 'middle',
+      nameGap: 26,
+      min: 0,
+      max: 1.05,
       nameTextStyle: { color: '#8c959f', fontSize: 10 },
       axisLabel: { color: '#57606a' },
       splitLine: theme.splitLine,
@@ -218,6 +224,8 @@ const costOption = computed<EChartsCoreOption | null>(() => {
     yAxis: {
       type: 'value',
       name: 'label 准确率',
+      nameLocation: 'middle',
+      nameGap: 38,
       min: 0,
       max: 1,
       nameTextStyle: { color: '#8c959f', fontSize: 10 },

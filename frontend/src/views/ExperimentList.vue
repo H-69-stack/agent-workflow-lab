@@ -119,6 +119,19 @@ const statusClass = (status: string) =>
   ({ completed: 'pass', failed: 'fail', running: 'running', queued: 'queued' })[status] ?? ''
 </script>
 
+<style scoped>
+/* The reference rung's button is disabled on purpose (it is always included), but the
+   global ``button:disabled { opacity: .45 }`` made its own "参考" badge unreadable.
+   Keep it visibly inert while staying legible. */
+button.rung-fixed:disabled {
+  opacity: 1;
+  background: rgba(130, 80, 223, 0.08);
+  border-color: rgba(130, 80, 223, 0.45);
+  color: var(--ref);
+  cursor: default;
+}
+</style>
+
 <template>
   <div>
     <div class="page-head">
@@ -198,7 +211,7 @@ const statusClass = (status: string) =>
           <button
             v-for="rung in ladder"
             :key="rung.level_id"
-            :class="{ primary: selectedLevels.includes(rung.level_id) }"
+            :class="{ primary: selectedLevels.includes(rung.level_id), 'rung-fixed': rung.level_id === referenceLevel }"
             :disabled="rung.level_id === referenceLevel"
             :title="`${rung.description}（成本 ${rung.estimated_cost}×）`"
             @click="toggleLevel(rung.level_id)"
