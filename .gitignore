@@ -20,3 +20,15 @@ dist/
 # Local scratch
 _tmp_*
 *.log
+# Throwaway dev probes and captured console output: useful while building, not part of the
+# record.  Anything that answers a question the checks should own moved into backend/tests/.
+_smoke_*.py
+_out_*.txt
+_runall*.txt
+
+# Secrets.  .env holds the API key and must never be committed; .env.example documents
+# the variable names only.  The pattern has no trailing slash so a file named .env is
+# matched at any depth (backend/.env, ./.env, ...).
+.env
+.env.*
+!.env.example

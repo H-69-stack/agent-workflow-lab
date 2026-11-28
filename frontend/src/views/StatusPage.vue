@@ -8,10 +8,13 @@
  * directory in the wrong place.
  */
 import { onMounted, ref } from 'vue'
-import { api, type LabStatus } from '../api'
+import { api, type LabStatus, type LLMStatus } from '../api'
 
 const status = ref<LabStatus | null>(null)
 const catalog = ref<Record<string, any> | null>(null)
+const llmStatus = ref<LLMStatus | null>(null)
+const pingResult = ref<Record<string, any> | null>(null)
+const pinging = ref(false)
 const failure = ref('')
 const loading = ref(true)
 
@@ -20,10 +23,28 @@ const load = async () => {
   failure.value = ''
   try {
     ;[status.value, catalog.value] = await Promise.all([api.status(), api.catalog()])
+    llmStatus.value = status.value.llm ?? (await api.llmStatus())
   } catch (error) {
     failure.value = (error as Error).message
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * The ping is explicit because it is the only thing on this page that costs tokens.
+ * A 503 comes back as a body, not an exception, so "no key configured" is rendered as
+ * guidance rather than an error box.
+ */
+const ping = async () => {
+  pinging.value = true
+  pingResult.value = null
+  try {
+    pingResult.value = await api.llmPing()
+  } catch (error) {
+    pingResult.value = { ok: false, error: 'request_failed', detail: (error as Error).message }
+  } finally {
+    pinging.value = false
   }
 }
 
@@ -176,6 +197,57 @@ const check = (value?: boolean) => (value ? 'pass' : 'fail')
               · {{ problem }}
             </div>
           </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 14px">
+        <div class="card-head">
+          <h2>语言模型接入</h2>
+          <span class="badge" :class="llmStatus?.configured ? 'pass' : 'blocked'">
+            {{ llmStatus?.configured ? '已配置' : '未配置' }}
+          </span>
+        </div>
+        <div class="note">
+          模型只负责<em>提议</em>结构编辑；图由确定性 Python 函数改写。提议被拒是记录下来的结果，
+          不是异常——所以提议有效率本身可被报告。
+        </div>
+        <table style="margin-top: 8px">
+          <tbody>
+            <tr>
+              <td style="width: 130px; color: var(--text-dim)">端点</td>
+              <td class="mono" style="font-size: 11px">{{ llmStatus?.base_url || '—' }}</td>
+            </tr>
+            <tr>
+              <td style="color: var(--text-dim)">模型</td>
+              <td class="mono" style="font-size: 11px">{{ llmStatus?.model || '—' }}</td>
+            </tr>
+            <tr>
+              <td style="color: var(--text-dim)">密钥</td>
+              <td class="mono" style="font-size: 11px">
+                {{ llmStatus?.key_hint || '—' }}
+                <span class="badge" style="margin-left: 6px">{{ llmStatus?.key_source || 'none' }}</span>
+              </td>
+            </tr>
+            <tr>
+              <td style="color: var(--text-dim)">推理模型</td>
+              <td>
+                <span class="badge" :class="llmStatus?.reasoning_model ? 'ref' : ''">
+                  {{ llmStatus?.reasoning_model ? '是' : '否' }}
+                </span>
+                <span class="note" style="margin-left: 8px">
+                  关闭思考的开关：{{ llmStatus?.thinking_toggle_supported ? '端点支持' : '端点静默忽略' }}
+                  ——推理 token 仍从 max_tokens 预算里扣，因此最小完成预算
+                  {{ llmStatus?.min_completion_budget }}。
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="row" style="margin-top: 10px; align-items: center; gap: 10px">
+          <button :disabled="pinging" @click="ping">{{ pinging ? '测试中…' : '测试一次往返' }}</button>
+          <span v-if="pingResult" class="note" :style="pingResult.ok ? 'color: var(--good)' : 'color: var(--bad)'">
+            {{ pingResult.ok ? `就绪：${pingResult.reply}（${pingResult.latency_s}s，输出 ${pingResult.tokens_out} token，其中推理 ${pingResult.reasoning_tokens}）` : `${pingResult.error}：${pingResult.detail}` }}
+          </span>
         </div>
       </div>
 

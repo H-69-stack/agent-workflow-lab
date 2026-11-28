@@ -8,7 +8,7 @@
  * blocked, and counting it as "a bad workflow" would be a measurement error.
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { api, type CandidateDTO, type TaskRow } from '../api'
+import { api, type CandidateDTO, type GraphNodeDTO, type LLMMutation, type LLMMutationAction, type TaskRow } from '../api'
 import DagView from '../components/DagView.vue'
 
 const tasks = ref<TaskRow[]>([])
@@ -19,6 +19,50 @@ const selected = ref<CandidateDTO | null>(null)
 const failure = ref('')
 const loading = ref(false)
 const resolvableSkills = ref<string[]>([])
+
+/* ---- model proposal ---------------------------------------------------------------- */
+// The menu is fetched without spending a call: when a proposal comes back rejected the
+// first question is "was the menu empty or was the model wrong", and answering it must not
+// cost tokens.  The mutation itself is an explicit click for the same reason.
+const menu = ref<LLMMutationAction[]>([])
+const menuNodeCount = ref(0)
+const proposal = ref<LLMMutation | null>(null)
+const proposing = ref(false)
+const proposalError = ref('')
+
+const loadMenu = async () => {
+  if (!taskId.value) return
+  menu.value = []
+  menuNodeCount.value = 0
+  proposal.value = null
+  proposalError.value = ''
+  try {
+    const result = await api.llmActions(taskId.value, selected.value?.candidate_id)
+    menu.value = result.actions
+    menuNodeCount.value = result.node_count
+  } catch (error) {
+    proposalError.value = (error as Error).message
+  }
+}
+
+const askModel = async () => {
+  if (!taskId.value) return
+  proposing.value = true
+  proposalError.value = ''
+  proposal.value = null
+  try {
+    proposal.value = await api.llmMutate({
+      task_id: taskId.value,
+      seed_candidate_id: selected.value?.candidate_id ?? null,
+    })
+  } catch (error) {
+    proposalError.value = (error as Error).message
+  } finally {
+    proposing.value = false
+  }
+}
+
+const childNodes = computed<GraphNodeDTO[]>(() => proposal.value?.child_graph?.nodes ?? [])
 
 const loadTasks = async () => {
   try {
@@ -59,6 +103,9 @@ const loadCandidates = async () => {
 
 onMounted(loadTasks)
 watch(taskId, loadCandidates)
+// The menu is computed from the *selected* graph, so it must be re-fetched on selection
+// change — a stale menu would offer edits whose target node no longer exists.
+watch(selected, loadMenu)
 
 const depthHistogram = computed(() => {
   const hist = (stats.value?.depth_histogram as Record<string, number>) ?? {}
@@ -185,6 +232,92 @@ const depthHistogram = computed(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px">
+      <div class="card-head">
+        <h2>让模型提议一次结构编辑</h2>
+        <span class="badge">{{ menu.length }} 个合法动作</span>
+      </div>
+
+      <div class="note">
+        模型只从下面这份<em>封闭清单</em>里选，清单由当前图算出；真正改图的是确定性 Python 函数。
+        清单里只出现"删掉它不会留下悬空引用"的节点——因此一个看起来合法的坏动作永远不会出现在这里，
+        模型也就不必为一个我们告诉它合法的选项负责。
+      </div>
+
+      <div v-if="proposalError" class="error-box" style="margin-top: 8px">{{ proposalError }}</div>
+
+      <div class="row" style="margin-top: 10px; gap: 10px; align-items: center">
+        <button :disabled="proposing || !menu.length" @click="askModel">
+          {{ proposing ? '请求中…' : '让模型提议' }}
+        </button>
+        <span class="note">种子图 {{ menuNodeCount }} 个节点 · 每次调用真实消耗同济额度</span>
+      </div>
+
+      <table v-if="menu.length" style="margin-top: 10px">
+        <thead>
+          <tr>
+            <th>动作</th>
+            <th>目标节点</th>
+            <th>含义</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="action in menu" :key="`${action.name}:${action.node_id}`">
+            <td class="mono" style="font-size: 11px">{{ action.name }}</td>
+            <td class="mono" style="font-size: 11px">{{ action.node_id }}</td>
+            <td class="note">{{ action.label }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div v-if="proposal" style="margin-top: 14px">
+        <div class="row" style="gap: 10px; align-items: center">
+          <span class="badge" :class="proposal.accepted ? 'pass' : 'fail'">
+            {{ proposal.accepted ? '已接受' : '已拒绝' }}
+          </span>
+          <span class="mono" style="font-size: 11px">
+            {{ proposal.accepted ? `${proposal.action}@${proposal.node_id}` : proposal.rejection }}
+          </span>
+          <span class="note">
+            模型 {{ proposal.llm?.model }} · 输入 {{ proposal.llm?.tokens_in }} / 输出
+            {{ proposal.llm?.tokens_out }}（其中推理 {{ proposal.llm?.reasoning_tokens }}）·
+            {{ proposal.llm?.latency_s }}s · finish={{ proposal.llm?.finish_reason }}
+          </span>
+        </div>
+
+        <div v-if="proposal.rationale" class="note" style="margin-top: 8px">
+          <strong>理由：</strong>{{ proposal.rationale }}
+        </div>
+        <div v-if="proposal.expected_effect" class="note" style="margin-top: 4px">
+          <strong>预期效果：</strong>{{ proposal.expected_effect }}
+        </div>
+
+        <div v-if="proposal.accepted" class="panel-grid two" style="margin-top: 12px">
+          <div class="card" style="background: var(--bg-soft)">
+            <div class="card-head"><h2>种子图</h2></div>
+            <DagView
+              v-if="proposal.seed_graph"
+              :nodes="proposal.seed_graph.nodes"
+              :resolvable="resolvableSkills"
+            />
+          </div>
+          <div class="card" style="background: var(--bg-soft)">
+            <div class="card-head">
+              <h2>子图</h2>
+              <span class="caption mono" style="font-size: 11px">{{ proposal.child_candidate_id }}</span>
+            </div>
+            <DagView v-if="childNodes.length" :nodes="childNodes" :resolvable="resolvableSkills" />
+            <div v-else class="empty">模型未返回子图</div>
+          </div>
+        </div>
+
+        <div v-if="proposal.accepted" class="note" style="margin-top: 8px">
+          提议<em>不</em>持久化为候选、也<em>不</em>执行：这一页回答的是"模型在这里会做什么"，
+          而提议有效率表需要的正是这个。执行子图是单独一步，否则论文里的成本账无法归因。
         </div>
       </div>
     </div>

@@ -83,6 +83,7 @@ utility 高出 0.34——全是合同检查的贡献。
 | `check_import.py` | **主系统自己**是否接受它（`create()` + `publish()`） | 任一 profile 失败即 1 |
 | `check_negative.py` | 校验器是否真的说得出"不行"（9 个坏载荷） | 有未被发现的用例即 1 |
 | `check_api.py` | HTTP 接口是否按浏览器的方式工作 | 任一断言失败即抛 |
+| `check_llm.py` | 封闭菜单永不出坏图、离单提议被拒、未配置返回 503 | 有断言失败即 1；无 key 只跳过 live 段 |
 
 ### `demo/run_demo.py`
 一条命令跑 M+F 并打印结论。不经过 HTTP，直接调库——目的是验证科学，不是验证传输层。
@@ -142,6 +143,30 @@ lab 里节点输出是扁平 dict，所以写成 `{{n3.features_74}}`；
 ### Windows 控制台 GBK
 `python demo/run_demo.py` 的中文标题会乱码，先 `$env:PYTHONIOENCODING="utf-8"`。
 
+### 动作菜单只列"没人读"的节点
+第一版把 `drop_node n1` 列为合法。n1 加载波形，`n2/n3/n4` 的 inputs 写着 `{{n1.signal}}`。
+删掉之后 `depends_on` 仍然自洽（没有指向不存在的 id），所以结构校验通过；执行时每个下游
+节点收到 `None`。
+
+根因：`depends_on` 是**排序**，`{{...}}` 是**数据读取**，重挂边只修前者。
+现在 `droppable_ids()` = 没有任何节点引用其 id 的节点，`_drop_node_factory` 里再查一次
+`dangling_references()` 作第二把锁。37 任务全空间 2479 个动作无一产出坏图。
+
+推论：**菜单必须由当前图算出，不能是固定动词表**。固定表会把约束违约的责任推给模型。
+
+### 无 node_id 的同名动作必须拒绝
+`drop_node` 会出现在多个节点上（n4、n7）。如果模型只回 `{"action":"drop_node"}` 不带
+`node_id`，静默取第一个会让"模型想改哪个节点"无法从记录回答，也会让提议表把一个模型
+从未请求的编辑算成它的。现在的行为是 `rejection="ambiguous_action:node_id_required"`。
+
+### 推理模型的空 content 是观测，不是异常
+`max_tokens` 太小时，推理 token 先把预算吃光，返回 `finish_reason="length"` 且 content 为空。
+这必须记为 `rejection="empty_content"` 而不是抛错——提议有效率的分母里包含它，否则
+"预算不足"会被悄悄从统计里抹掉，让提议质量看起来更好。
+
+### 未配置 key 要 503 而不是 500
+客户端没问题，依赖有问题。页面据此显示"填 key"的提示，而不是一张栈。
+
 ---
 
 ## 7. 尚未解决的已知缺陷
@@ -153,3 +178,5 @@ lab 里节点输出是扁平 dict，所以写成 `{{n3.features_74}}`；
   `phm.skill.<kebab>` 三套别名），但如果将来主系统的激活逻辑变了，这里要跟着变。
 - **样本量对 rho 的影响**：n=12 与 n=37 的 rho 绝对值差别明显（F0 从 0.239 到 0.629）。
   正式结论必须用全量 37。
+- **模型提议尚未接入搜索循环**：`POST /api/llm/mutations` 只回答"模型在这里会做什么"，
+  不落库、不执行。接入前必须先定成本归因口径（一次提议的 token 成本算进哪一轮预算）。

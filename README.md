@@ -77,10 +77,12 @@ workflow-research-lab/
 │   ├── store.py         SQLite 持久化（实验/候选/观测/事件/产物）
 │   ├── experiments.py   M 与 F 两个通道的编排；S/A 显式 501
 │   ├── export.py        导出成主系统工作流 JSON + 契约校验
-│   ├── app.py           FastAPI，26 条路由，含 SSE
+│   ├── llm.py           同济端点客户端（重试、账本、永不回显 key）
+│   ├── llm_mutation.py  封闭动作菜单 + 模型提议校验（模型不写图）
+│   ├── app.py           FastAPI，30 条路由，含 SSE
 │   └── serve.py         启动入口
 ├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图）
-├── backend/tests/       5 个检查脚本（python -m tests.run_all）
+├── backend/tests/       6 个检查脚本（python -m tests.run_all）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
 └── docs/                设计与验证记录
 ```
@@ -112,6 +114,61 @@ F4 能成为免费午餐、F0 会毁掉谱线，这个差别只有在"数据在�
 | **事件时间线** | 实验产生的事件类型分布，全部落库、刷新可重放 |
 | **DAG 交互图** | 候选工作流的节点图，节点按"能否回插"上色（绿=主系统有对等技能，黄=没有） |
 | **回插导出** | 导出件 JSON + issues 分级（error/warning/info）+ 能力映射 + 被丢弃的绑定 + 导入命令 |
+| **模型提议** | 封闭动作菜单 + 模型选中的动作/理由/预期效果 + 种子图与子图并排 + token 与延迟 |
+
+---
+
+## 4.5 模型提议（DeepSeek-V4.1-Flash @ 同济）
+
+模型只做一件事：**从由图算出的封闭清单里挑一个动作**。改图的是确定性 Python 函数。
+
+这条纪律不是洁癖。如果模型能自由生成 DAG，那"提议有效率"这个指标就没法解释——被拒的
+提议里既有模型想错、也有我们没告诉它约束。把菜单做成由当前图算出的枚举，拒绝就只剩
+"模型没按清单选"一种含义。
+
+### 菜单为什么必须由代码生成
+
+第一版菜单把 `drop_node n1` 列为合法。n1 是波形加载节点，`n2/n3/n4` 的 inputs 都写着
+`{{n1.signal}}`——删掉 n1 之后图结构完全合法（没有悬空 `depends_on`），执行时每个下游
+节点静默收到 `None`。
+
+根因是 `depends_on` 与 `{{...}}` 是两件事：前者是排序，后者是数据读取。重挂边只修前者。
+
+现在菜单只列"没有任何节点读它"的节点（`droppable_ids`），`_drop_node_factory` 里还有第二把
+锁再查一次 `dangling_references`。37 任务全空间 2479 个动作，没有一个产出坏图
+（`tests/check_llm.py` 的 `menu_guard`）。
+
+### 端点的三条约定
+
+- `GET /api/llm/actions` 不出 token。提议被拒时第一个问题总是"菜单空还是模型错"，回答它不该花钱。
+- `POST /api/llm/mutations` **不落库、不执行**子图。静默花执行预算会让论文里的成本账无法归因。
+- 未配置 key 时 `POST /api/llm/ping` 返回 **503 而不是 500**：客户端没问题，依赖有问题。
+  页面上显示成"填 key"的提示，不是栈。
+
+### 使用
+
+```bash
+cp .env.example .env        # 然后填 WRL_LLM_API_KEY
+cd backend && python -m tests.check_llm     # 菜单守卫 + 一次真实往返 + 5 个坏载荷
+```
+
+```bash
+curl -s localhost:8100/api/llm/status | python -m json.tool   # 不含 key，只有 sk-12f…ad8c
+curl -s -X POST localhost:8100/api/llm/ping | python -m json.tool
+curl -s "localhost:8100/api/llm/actions?task_id=<task>" | python -m json.tool    # 免费
+curl -s -X POST localhost:8100/api/llm/mutations \
+  -H 'Content-Type: application/json' -d '{"task_id":"<task>"}' | python -m json.tool
+```
+
+### 关于这个模型的三个实测事实（改代码前请读）
+
+1. **它是推理模型，`thinking={"type":"disabled"}` 被静默忽略**。带上该参数照样报
+   `reasoning_tokens`（实测 81–266），所以代码从不宣称已关闭思考。
+2. **推理 token 从 `max_tokens` 里扣**。`max_tokens=30` 的结果不是"短答案"，而是
+   `finish_reason="length"` 加**空 content**。因此 `MIN_COMPLETION_BUDGET = 512` 兜底，
+   空 content 被记为 `rejection="empty_content"`——这是观测，不是异常。
+3. **模型 id 大小写敏感**：`DeepSeek-V4.1-Flash`。写成小写会 400。同济端点共 13 个模型，
+   `GET /v1/models` 可列。
 
 ---
 
@@ -203,6 +260,12 @@ npm run dev                                # http://localhost:5273
 | `WRL_MAIN_SYSTEM` | `<repo>/../magent-main` | 主系统位置，只读 |
 | `WRL_TASKSET` | `<main>/research/exp/taskset_v1_prepared.json` | 任务集 |
 | `WRL_CLASSIFIERS` | `<main>/workspace/research/benchmark/eval_classifiers` | 量具 |
+| `WRL_LLM_API_KEY` | 空 | 同济 key；也可以写进 `.env`（见 §12） |
+| `WRL_LLM_MODEL` | `DeepSeek-V4.1-Flash` | 模型 id，**大小写敏感** |
+| `WRL_LLM_BASE_URL` | `https://agi.tongji.edu.cn/v1` | 端点 |
+
+进程环境变量优先于 `.env` 文件。变量名刻意与主系统的 `LLM_*` 不同：两个系统常在同一 shell 里
+启动，同名会被互相覆盖。
 
 ---
 
@@ -243,7 +306,7 @@ npm run dev                                # http://localhost:5273
 
 **已验证**
 
-仓库自带 5 个检查脚本，一条命令全跑（`cd backend && python -m tests.run_all`）：
+仓库自带 6 个检查脚本，一条命令全跑（`cd backend && python -m tests.run_all`）：
 
 | 脚本 | 回答的问题 |
 |---|---|
@@ -252,6 +315,9 @@ npm run dev                                # http://localhost:5273
 | `tests/check_import.py` | **主系统自己**是否接受它 —— `create()` 与 `publish()` |
 | `tests/check_negative.py` | 校验器是否真的说得出"不行"（9 个被改坏的载荷） |
 | `tests/check_api.py` | HTTP 接口是否按浏览器的方式工作（含三种拒绝路径） |
+| `tests/check_llm.py` | 封闭动作菜单是否永不出坏图、离单提议是否被拒、未配置是否 503 |
+
+`--no-llm` 可跳过唯一花钱的那项，无 key 时其余五项照跑。
 
 结论：
 
@@ -267,9 +333,10 @@ npm run dev                                # http://localhost:5273
 - **S（空间）与 A（算法）通道**：`POST /api/experiments/search` 返回 501，并说明接口形状
   `f(候选空间, 保真阶梯, 预算) -> (选中候选, 观测, 决策序列)`。`candidates.mutate()` 已提供
   三种结构邻居（删节点 / 插 `spectral_peak_pick` / 改接 FFT 直连诊断），是给下一步留的接口。
-- **LLM 变异**：本轮测的是结构与保真，能力层刻意无 LLM。
 - **多保真联合分析**：现在一次实验扫一条阶梯，尚未做"不同候选 × 不同保真"的联合表。
 - **分类器重训**：量具就是量具，重训会让历史实验不可比。
+- **模型提议尚未进入实验循环**：`POST /api/llm/mutations` 只回答"模型在这里会做什么"，
+  接受结果不落库、不执行。把提议接进搜索是 S/A 通道的工作，且必须先有成本归因口径。
 
 ---
 

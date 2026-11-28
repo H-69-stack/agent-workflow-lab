@@ -15,6 +15,8 @@ export interface LabStatus {
   classifiers: Record<string, any>
   fidelity_ladder: LadderRung[]
   registry: Record<string, any>
+  /** Present without `ledger`: the status page must render before any token is spent. */
+  llm?: LLMStatus
 }
 
 export interface LadderRung {
@@ -105,6 +107,58 @@ export interface FidelityTable {
   flip_matrix: { levels: string[]; matrix: (number | null)[][] } | null
   task_outcomes: Record<string, Record<string, string | null>>
   reference_level: string
+}
+
+export interface LLMStatus {
+  configured: boolean
+  base_url: string
+  model: string
+  timeout_seconds: number
+  max_tokens: number
+  key_source: 'environment' | 'file' | 'none'
+  /** Never the key itself — only a shape like `sk-12f…ad8c`. */
+  key_hint: string
+  reasoning_model: boolean
+  /**
+   * False because the endpoint silently ignores `thinking: {type:"disabled"}` (measured).
+   * The UI shows this rather than pretending reasoning can be turned off.
+   */
+  thinking_toggle_supported: boolean
+  min_completion_budget: number
+}
+
+export interface LLMMutationAction {
+  name: string
+  node_id: string
+  label: string
+  hint: string
+}
+
+export interface LLMMutation {
+  ok: boolean
+  task_id: string
+  seed_candidate_id: string
+  seed_node_count: number
+  legal_action_count: number
+  accepted: boolean
+  action: string
+  node_id: string
+  rationale: string
+  expected_effect: string
+  rejection: string
+  child_candidate_id: string
+  parent_candidate_id: string
+  seed_graph?: { nodes: GraphNodeDTO[] }
+  child_graph?: { nodes: GraphNodeDTO[] } | null
+  llm: {
+    model?: string
+    finish_reason?: string | null
+    tokens_in?: number
+    tokens_out?: number
+    reasoning_tokens?: number
+    latency_s?: number
+    cost?: number
+  }
 }
 
 export interface ExportReportDTO {
@@ -204,6 +258,25 @@ export const api = {
   artifact: (id: string) => request<ArtifactDTO>(`/api/artifacts/${id}`),
   deleteArtifact: (id: string) =>
     request<{ deleted: string }>(`/api/artifacts/${id}`, { method: 'DELETE' }),
+
+  llmStatus: () => request<LLMStatus>('/api/llm/status'),
+  /** Returns the ok:false body as data when unconfigured (503), rather than throwing. */
+  llmPing: async (): Promise<{ ok: boolean; error?: string; detail?: string; reply?: string; model?: string }> => {
+    const response = await fetch('/api/llm/ping', { method: 'POST' })
+    return (await response.json()) as any
+  },
+  llmActions: (taskId: string, candidateId?: string) => {
+    const q = new URLSearchParams({ task_id: taskId })
+    if (candidateId) q.set('candidate_id', candidateId)
+    return request<{
+      task_id: string
+      candidate_id: string | null
+      node_count: number
+      actions: LLMMutationAction[]
+    }>(`/api/llm/actions?${q}`)
+  },
+  llmMutate: (body: Record<string, any>) =>
+    request<LLMMutation>('/api/llm/mutations', { method: 'POST', body: JSON.stringify(body) }),
 }
 
 /**

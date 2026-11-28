@@ -21,13 +21,15 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import candidates as candidate_mod
 from . import experiments as exp_mod
 from . import export as export_mod
 from . import fidelity, registry, taskset
+from . import llm as llm_mod
+from . import llm_mutation as llm_mutation_mod
 from .config import settings
 from .store import Store
 
@@ -77,6 +79,14 @@ def status() -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - the UI must show the error, not crash
         payload["taskset"]["error"] = str(exc)
     payload["registry"] = registry.registry().describe()
+    # Model readiness without a network call: the status page must render instantly and
+    # must not spend a token merely to tell the user whether a key is present.  A live
+    # round trip lives behind POST /api/llm/ping, which the UI calls only on request.
+    payload["llm"] = {
+        key: value
+        for key, value in llm_mod.client().describe().items()
+        if key not in ("ledger",)
+    }
     return payload
 
 
@@ -179,6 +189,103 @@ def list_candidates(task_id: str, limit: int = Query(40, ge=1, le=200)) -> Dict[
         "stats": candidate_mod.space_stats(task_id, max_candidates=limit),
         "candidates": [c.to_dict() for c in space],
     }
+
+
+# --------------------------------------------------------------------------------------
+# Model access (proposal only — never on the scoring path)
+# --------------------------------------------------------------------------------------
+
+
+class PingRequest(BaseModel):
+    pass
+
+
+class MutationRequest(BaseModel):
+    task_id: str
+    seed_candidate_id: Optional[str] = None
+    max_tokens: int = Field(default=900, ge=llm_mod.MIN_COMPLETION_BUDGET, le=8000)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+
+@app.get("/api/llm/status")
+def llm_status() -> Dict[str, Any]:
+    """Configuration + ledger.  Never returns the key, only a hint of it."""
+    return llm_mod.client().describe()
+
+
+@app.post("/api/llm/ping")
+def llm_ping(_: Optional[PingRequest] = None) -> Dict[str, Any]:
+    """One round trip.  Reported as data, including the not-configured case."""
+    try:
+        return {"ok": True, **llm_mod.ping()}
+    except llm_mod.LLMError as exc:
+        # 503 rather than 500: the client is fine, the dependency is not.  The UI uses this
+        # to show "填 key" instead of a stack trace.
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": exc.kind, "detail": str(exc)},
+        )
+
+
+@app.get("/api/llm/actions")
+def llm_actions(task_id: str, candidate_id: Optional[str] = None) -> Dict[str, Any]:
+    """The closed menu the model would be offered — visible without spending a call.
+
+    Exposed separately on purpose: when a proposal comes back rejected, the first question is
+    always "was the menu empty or was the model wrong", and answering it should not cost
+    tokens.
+    """
+    ts = _load_taskset()
+    if task_id not in ts.by_id():
+        raise HTTPException(status_code=404, detail=f"unknown task {task_id}")
+    space = candidate_mod.enumerate_space(task_id)
+    if not space:
+        return {"task_id": task_id, "candidate_id": None, "actions": [], "node_count": 0}
+    seed = next((c for c in space if c.candidate_id == candidate_id), None) if candidate_id else None
+    if candidate_id and seed is None:
+        raise HTTPException(status_code=404, detail=f"unknown candidate {candidate_id} for task {task_id}")
+    seed = seed or max(space, key=lambda c: len(c.graph.nodes))
+    actions = llm_mutation_mod.legal_actions(seed.graph)
+    return {
+        "task_id": task_id,
+        "candidate_id": seed.candidate_id,
+        "node_count": len(seed.graph.nodes),
+        "actions": [
+            {"name": a.name, "node_id": a.node_id, "label": a.label, "hint": a.rationale_hint}
+            for a in actions
+        ],
+    }
+
+
+@app.post("/api/llm/mutations")
+def llm_mutations(req: MutationRequest) -> Dict[str, Any]:
+    """Ask the model for one structural edit on a seed candidate.
+
+    The proposal is *not* persisted as a candidate and *not* executed: this endpoint answers
+    "what would the model do here", which is what a proposal-validity table needs.  Running
+    the child is a separate, explicit step (``POST /api/export`` or an experiment), because
+    silently spending execution budget on a model suggestion would make the cost accounting
+    in the paper unattributable.
+    """
+    ts = _load_taskset()
+    if req.task_id not in ts.by_id():
+        raise HTTPException(status_code=404, detail=f"unknown task {req.task_id}")
+
+    try:
+        payload = llm_mutation_mod.propose_for_task(
+            req.task_id,
+            seed_candidate_id=req.seed_candidate_id,
+            max_tokens=req.max_tokens,
+            temperature=req.temperature,
+        )
+    except llm_mod.LLMError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": exc.kind, "detail": str(exc)},
+        )
+    if payload.get("error") == "no_candidates":
+        raise HTTPException(status_code=409, detail=f"task {req.task_id} has no candidates")
+    return {"ok": True, **payload}
 
 
 # --------------------------------------------------------------------------------------
