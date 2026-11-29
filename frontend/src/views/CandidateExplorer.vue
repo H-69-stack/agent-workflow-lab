@@ -9,6 +9,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CandidateDTO, type GraphNodeDTO, type LLMMutation, type LLMMutationAction, type TaskRow } from '../api'
+import { count, cost, int, post4 } from '../format'
 import DagView from '../components/DagView.vue'
 
 const tasks = ref<TaskRow[]>([])
@@ -110,27 +111,47 @@ watch(selected, loadMenu)
 const depthHistogram = computed(() => {
   const hist = (stats.value?.depth_histogram as Record<string, number>) ?? {}
   return Object.entries(hist)
-    .map(([depth, count]) => ({ depth: Number(depth), count }))
+    .map(([depth, n]) => ({ depth: Number(depth), count: n }))
     .sort((a, b) => a.depth - b.depth)
+})
+
+// Whether the space is *computationally* diverse, not just structurally.  A space whose
+// candidates all feed the same features to the diagnosis step cannot change the answer no
+// matter which one the search picks, and that fact has to be visible before the search runs.
+const flatness = computed(() => {
+  const distinct = Number(stats.value?.distinct_bandwidths ?? 0)
+  if (!distinct) return { level: 'unknown' as const, text: '枚举后才知道' }
+  if (distinct > 1) {
+    return {
+      level: 'flat-no' as const,
+      text: `${distinct} 种包络带宽（${(stats.value?.bandwidth_options ?? []).join(' / ')}），判定会随带宽改变`,
+    }
+  }
+  return { level: 'flat-yes' as const, text: '只有一种带宽：结构不同但计算等价' }
 })
 </script>
 
 <template>
-  <div>
-    <div class="page-head">
-      <div>
-        <h1>候选空间</h1>
-        <div class="hint">
-          枚举是<em>确定性</em>的：同一任务必然得到同一 candidate_id，这是复现性的前提。
-          空间规模如实报出，不静默截断。
+  <div class="page">
+    <header class="page-head">
+      <div class="page-head-main">
+        <div>
+          <h1>候选空间</h1>
+          <p class="hint">
+            枚举是<em>确定性</em>的：同一任务必然得到同一 candidate_id，这是复现性的前提。
+            空间规模如实报出，不静默截断。
+          </p>
         </div>
       </div>
+    </header>
+
+    <div v-if="failure" class="alert alert--danger" role="alert">
+      <div class="alert__title">枚举失败</div>
+      <div class="alert__body">{{ failure }}</div>
     </div>
 
-    <div v-if="failure" class="error-box">{{ failure }}</div>
-
     <div class="card">
-      <div class="row">
+      <div class="row" style="align-items: flex-end">
         <label class="field" style="flex: 1; min-width: 320px">
           任务（带 label 检查的 diagnosis 任务）
           <select v-model="taskId" style="width: 100%">
@@ -139,63 +160,93 @@ const depthHistogram = computed(() => {
             </option>
           </select>
         </label>
-        <button :disabled="loading" @click="loadCandidates">重新枚举</button>
+        <button type="button" :disabled="loading" :class="{ 'is-loading': loading }" @click="loadCandidates">
+          {{ loading ? '枚举中…' : '重新枚举' }}
+        </button>
+      </div>
+
+      <div class="form-hint-live" style="margin-top: 10px">
+        计算平坦性：{{ flatness.text }}
+        <span v-if="flatness.level === 'flat-yes'" class="badge badge--sm fail" style="margin-left: 6px">
+          不可搜索
+        </span>
+        <span v-else-if="flatness.level === 'flat-no'" class="badge badge--sm pass" style="margin-left: 6px">
+          可搜索
+        </span>
       </div>
 
       <div class="metric-row" style="margin-top: 16px">
         <div class="metric">
           <span class="label">空间大小</span>
-          <span class="value">{{ stats.size ?? '—' }}</span>
+          <span class="value">{{ int(stats.size) }}</span>
+          <span class="foot">去重后的不同图</span>
         </div>
         <div class="metric">
           <span class="label">可达 label</span>
-          <span class="value" style="color: var(--good)">{{ stats.reaches_label ?? '—' }}</span>
-          <span class="foot">能产出 features_74</span>
+          <span class="value">{{ int(stats.reaches_label) }}</span>
+          <span class="foot">
+            <span class="badge badge--sm pass">可判</span>
+            能产出 features_74
+          </span>
         </div>
         <div class="metric">
           <span class="label">不可达 label</span>
-          <span class="value" style="color: var(--warn)">{{ stats.cannot_reach_label ?? '—' }}</span>
-          <span class="foot">任何档位都会被判 blocked</span>
+          <span class="value">{{ int(stats.cannot_reach_label) }}</span>
+          <span class="foot">
+            <span class="badge badge--sm blocked">阻塞</span>
+            任何档位都会被判 blocked
+          </span>
+        </div>
+        <div class="metric">
+          <span class="label">包络带宽</span>
+          <span class="value small">{{ int(stats.distinct_bandwidths) }} 种</span>
+          <span class="foot">决定诊断结论的那根轴</span>
         </div>
         <div class="metric">
           <span class="label">深度分布</span>
           <span class="value small">
             {{ depthHistogram.map((d) => `${d.depth}跳:${d.count}`).join(' · ') || '—' }}
           </span>
+          <span class="foot">节点数相同的图才算同一个深度</span>
         </div>
       </div>
     </div>
 
-    <div class="panel-grid two" style="margin-top: 14px">
+    <div class="panel-grid two" style="margin-top: 16px">
       <div class="card">
         <div class="card-head">
           <h2>候选列表</h2>
-          <span class="caption">{{ candidates.length }} 个</span>
+          <span class="caption">{{ count(candidates.length) }} 个 · 点击选中看结构</span>
         </div>
-        <div class="scroll-x" style="max-height: 520px; overflow-y: auto">
-          <table>
+        <div v-if="loading" class="sk sk--table"></div>
+        <div v-else-if="!candidates.length" class="empty">
+          <div class="empty-title">这个任务没有候选。</div>
+          <div class="empty-hint">换一个任务，或者先确认任务集已就绪（数据与就绪页）。</div>
+        </div>
+        <div v-else class="scroll-x table-viewport">
+          <table class="table-compact">
+            <caption>{{ count(candidates.length) }} 行</caption>
             <thead>
               <tr>
-                <th>候选</th>
-                <th class="num">节点</th>
-                <th>组件链</th>
+                <th scope="col">候选</th>
+                <th scope="col" class="num">节点</th>
+                <th scope="col">组件链</th>
               </tr>
             </thead>
             <tbody>
               <tr
                 v-for="candidate in candidates"
                 :key="candidate.candidate_id"
-                :style="{
-                  cursor: 'pointer',
-                  background:
-                    selected?.candidate_id === candidate.candidate_id ? 'rgba(9, 105, 218, 0.06)' : undefined,
-                }"
+                :class="{ 'is-selected': selected?.candidate_id === candidate.candidate_id }"
+                style="cursor: pointer"
                 @click="selected = candidate"
               >
-                <td class="mono" style="font-size: 11px">{{ candidate.candidate_id }}</td>
-                <td class="num">{{ candidate.depth }}</td>
-                <td class="note" style="max-width: 260px">
-                  {{ candidate.component_ids.join(' → ') }}
+                <th scope="row" class="cell-id">{{ candidate.candidate_id }}</th>
+                <td class="num">{{ int(candidate.depth) }}</td>
+                <!-- component chain is an identifier chain: single line with a title, not a
+                     wrapped prose payload -->
+                <td class="mono" :title="candidate.component_ids.join(' → ')" style="max-width: 260px">
+                  <span class="path">{{ candidate.component_ids.join(' → ') }}</span>
                 </td>
               </tr>
             </tbody>
@@ -209,95 +260,114 @@ const depthHistogram = computed(() => {
           <span class="caption">{{ selected?.reason }}</span>
         </div>
         <DagView v-if="selected" :nodes="selected.graph.nodes" :resolvable="resolvableSkills" />
-        <div v-else class="empty">选择一个候选查看 DAG</div>
+        <div v-else class="empty">
+          <div class="empty-title">还没有选中候选。</div>
+          <div class="empty-hint">左边点一行，这里画它的 DAG。</div>
+        </div>
 
-        <div v-if="selected" class="card" style="margin-top: 12px; background: var(--bg-soft)">
-          <table>
-            <thead>
-              <tr>
-                <th>节点</th>
-                <th>Agent · Skill</th>
-                <th>产物</th>
-                <th>依赖</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="node in selected.graph.nodes" :key="node.node_id">
-                <td class="mono" style="font-size: 11px">{{ node.node_id }}</td>
-                <td class="mono" style="font-size: 11px">
-                  {{ node.agent }}<br /><span style="color: var(--text-faint)">{{ node.skill }}</span>
-                </td>
-                <td class="mono" style="font-size: 11px">{{ node.output_key }}</td>
-                <td class="mono" style="font-size: 11px">{{ node.depends_on.join(', ') || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="selected" class="panel-inset" style="margin-top: 12px">
+          <div class="scroll-x">
+            <table class="table-compact">
+              <caption>{{ int(selected.graph.nodes.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">节点</th>
+                  <th scope="col">Agent · Skill</th>
+                  <th scope="col">产物</th>
+                  <th scope="col">依赖</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="node in selected.graph.nodes" :key="node.node_id">
+                  <th scope="row" class="mono">{{ node.node_id }}</th>
+                  <td class="mono">
+                    {{ node.agent }}
+                    <div class="subline mono">{{ node.skill }}</div>
+                  </td>
+                  <td class="mono">{{ node.output_key }}</td>
+                  <td class="mono">{{ node.depends_on.join(', ') || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
 
-    <div class="card" style="margin-top: 14px">
+    <div class="card" style="margin-top: 16px">
       <div class="card-head">
         <h2>让模型提议一次结构编辑</h2>
-        <span class="badge">{{ menu.length }} 个合法动作</span>
+        <span class="tag">{{ int(menu.length) }} 个合法动作</span>
       </div>
 
       <div class="note">
         模型只从下面这份<em>封闭清单</em>里选，清单由当前图算出；真正改图的是确定性 Python 函数。
-        清单里只出现"删掉它不会留下悬空引用"的节点——因此一个看起来合法的坏动作永远不会出现在这里，
+        清单里只出现“删掉它不会留下悬空引用”的节点——因此一个看起来合法的坏动作永远不会出现在这里，
         模型也就不必为一个我们告诉它合法的选项负责。
       </div>
 
-      <div v-if="proposalError" class="error-box" style="margin-top: 8px">{{ proposalError }}</div>
-
-      <div class="row" style="margin-top: 10px; gap: 10px; align-items: center">
-        <button :disabled="proposing || !menu.length" @click="askModel">
-          {{ proposing ? '请求中…' : '让模型提议' }}
-        </button>
-        <span class="note">种子图 {{ menuNodeCount }} 个节点 · 每次调用真实消耗同济额度</span>
+      <div v-if="proposalError" class="alert alert--danger" role="alert" style="margin-top: 10px">
+        <div class="alert__title">提议没有完成</div>
+        <div class="alert__body">{{ proposalError }}</div>
       </div>
 
-      <table v-if="menu.length" style="margin-top: 10px">
-        <thead>
-          <tr>
-            <th>动作</th>
-            <th>目标节点</th>
-            <th>含义</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="action in menu" :key="`${action.name}:${action.node_id}`">
-            <td class="mono" style="font-size: 11px">{{ action.name }}</td>
-            <td class="mono" style="font-size: 11px">{{ action.node_id }}</td>
-            <td class="note">{{ action.label }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="row" style="margin-top: 12px; gap: 10px; align-items: center">
+        <!-- the page's one primary -->
+        <button class="primary" type="button" :disabled="proposing || !menu.length" :class="{ 'is-loading': proposing }" @click="askModel">
+          {{ proposing ? '请求中…' : '让模型提议' }}
+        </button>
+        <span class="subline" style="margin: 0">
+          种子图 {{ int(menuNodeCount) }} 个节点 · 每次调用真实消耗同济额度
+        </span>
+      </div>
 
-      <div v-if="proposal" style="margin-top: 14px">
+      <div v-if="menu.length" class="scroll-x table-viewport" style="margin-top: 12px">
+        <table class="table-compact">
+          <caption>{{ int(menu.length) }} 行</caption>
+          <thead>
+            <tr>
+              <th scope="col">动作</th>
+              <th scope="col">目标节点</th>
+              <th scope="col">含义</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="action in menu" :key="`${action.name}:${action.node_id}`">
+              <th scope="row" class="mono">{{ action.name }}</th>
+              <td class="mono">{{ action.node_id }}</td>
+              <td class="payload">{{ action.label }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="proposal" style="margin-top: 16px">
         <div class="row" style="gap: 10px; align-items: center">
           <span class="badge" :class="proposal.accepted ? 'pass' : 'fail'">
             {{ proposal.accepted ? '已接受' : '已拒绝' }}
           </span>
-          <span class="mono" style="font-size: 11px">
+          <span class="mono">
             {{ proposal.accepted ? `${proposal.action}@${proposal.node_id}` : proposal.rejection }}
           </span>
-          <span class="note">
-            模型 {{ proposal.llm?.model }} · 输入 {{ proposal.llm?.tokens_in }} / 输出
-            {{ proposal.llm?.tokens_out }}（其中推理 {{ proposal.llm?.reasoning_tokens }}）·
-            {{ proposal.llm?.latency_s }}s · finish={{ proposal.llm?.finish_reason }}
-          </span>
+        </div>
+        <div class="tagline" style="margin-top: 8px">
+          <span class="tag">{{ proposal.llm?.model }}</span>
+          <span class="tag tag--num">输入 {{ int(proposal.llm?.tokens_in) }}</span>
+          <span class="tag tag--num">输出 {{ int(proposal.llm?.tokens_out) }}</span>
+          <span class="tag tag--num">推理 {{ int(proposal.llm?.reasoning_tokens) }}</span>
+          <span class="tag tag--num">{{ proposal.llm?.latency_s }}s</span>
+          <span class="tag">{{ proposal.llm?.finish_reason }}</span>
         </div>
 
-        <div v-if="proposal.rationale" class="note" style="margin-top: 8px">
+        <div v-if="proposal.rationale" class="note" style="margin-top: 10px">
           <strong>理由：</strong>{{ proposal.rationale }}
         </div>
         <div v-if="proposal.expected_effect" class="note" style="margin-top: 4px">
           <strong>预期效果：</strong>{{ proposal.expected_effect }}
         </div>
 
-        <div v-if="proposal.accepted" class="panel-grid two" style="margin-top: 12px">
-          <div class="card" style="background: var(--bg-soft)">
+        <div v-if="proposal.accepted" class="panel-grid two" style="margin-top: 14px">
+          <div class="panel-inset">
             <div class="card-head"><h2>种子图</h2></div>
             <DagView
               v-if="proposal.seed_graph"
@@ -305,18 +375,21 @@ const depthHistogram = computed(() => {
               :resolvable="resolvableSkills"
             />
           </div>
-          <div class="card" style="background: var(--bg-soft)">
+          <div class="panel-inset">
             <div class="card-head">
               <h2>子图</h2>
-              <span class="caption mono" style="font-size: 11px">{{ proposal.child_candidate_id }}</span>
+              <span class="caption mono">{{ proposal.child_candidate_id }}</span>
             </div>
             <DagView v-if="childNodes.length" :nodes="childNodes" :resolvable="resolvableSkills" />
-            <div v-else class="empty">模型未返回子图</div>
+            <div v-else class="empty">
+              <div class="empty-title">模型没有返回子图。</div>
+              <div class="empty-hint">接受但无图通常意味着提议只改了参数。</div>
+            </div>
           </div>
         </div>
 
-        <div v-if="proposal.accepted" class="note" style="margin-top: 8px">
-          提议<em>不</em>持久化为候选、也<em>不</em>执行：这一页回答的是"模型在这里会做什么"，
+        <div v-if="proposal.accepted" class="note" style="margin-top: 10px">
+          提议<em>不</em>持久化为候选、也<em>不</em>执行：这一页回答的是“模型在这里会做什么”，
           而提议有效率表需要的正是这个。执行子图是单独一步，否则论文里的成本账无法归因。
         </div>
       </div>

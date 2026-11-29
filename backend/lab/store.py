@@ -292,7 +292,15 @@ class Store:
                 (experiment_id, after, limit),
             ).fetchall()
         return [
-            {"seq": r["seq"], "type": r["type"], "payload": json.loads(r["payload"]), "at": r["created_at"]}
+            {
+                "seq": r["seq"],
+                "type": r["type"],
+                "payload": json.loads(r["payload"]),
+                # `at` predates the detail timeline and is what the SSE frames carry;
+                # `created_at` is the same instant under the name the views read.
+                "at": r["created_at"],
+                "created_at": r["created_at"],
+            }
             for r in rows
         ]
 

@@ -2,10 +2,13 @@
 /**
  * DAG of a candidate workflow.
  *
- * Nodes are coloured by whether the capability survives export to the main system, because
- * that is the question this view exists to answer before you invest in a candidate: the
- * lab can execute `envelope_spectrum_analysis`, but the main system has no such skill, so
- * a graph built on it is not something you can publish unchanged.
+ * Nodes are outlined by whether the capability survives export to the main system, because
+ * that is the question this view exists to answer before you invest in a candidate: the lab
+ * can execute `envelope_spectrum_analysis`, but the main system has no such skill, so a
+ * graph built on it is not something you can publish unchanged.
+ *
+ * Colour lives in CSS classes, not attributes: SVG honours `var()`, and a literal here would
+ * be a fourth copy of the palette that survives the next theme change.
  */
 import { computed } from 'vue'
 import type { GraphNodeDTO } from '../api'
@@ -16,10 +19,13 @@ const props = defineProps<{
   resolvable?: string[]
 }>()
 
-const WIDTH = 176
-const HEIGHT = 74
-const GAP_X = 54
+// design-system §C9 — 192×84 with 56/20 gaps; the wider node is what buys the four text
+// lines room without wrapping any of them.
+const WIDTH = 192
+const HEIGHT = 84
+const GAP_X = 56
 const GAP_Y = 20
+const ORIGIN = 24
 
 interface Laid {
   node: GraphNodeDTO
@@ -28,7 +34,7 @@ interface Laid {
   depth: number
 }
 
-const layout = computed<{ placed: Laid[]; links: { from: Laid; to: Laid }[]; width: number; height: number }>(() => {
+const layout = computed<{ placed: Laid[]; links: { from: Laid; to: Laid }[]; levels: number[]; width: number; height: number }>(() => {
   const byId = new Map(props.nodes.map((n) => [n.node_id, n]))
   const depth = new Map<string, number>()
   const resolving = new Set<string>()
@@ -54,7 +60,7 @@ const layout = computed<{ placed: Laid[]; links: { from: Laid; to: Laid }[]; wid
       const d = depthOf(node.node_id)
       const row = rows.get(d) ?? 0
       rows.set(d, row + 1)
-      return { node, depth: d, x: 24 + d * (WIDTH + GAP_X), y: 24 + row * (HEIGHT + GAP_Y) }
+      return { node, depth: d, x: ORIGIN + d * (WIDTH + GAP_X), y: ORIGIN + row * (HEIGHT + GAP_Y) }
     })
 
   const placedById = new Map(placed.map((p) => [p.node.node_id, p]))
@@ -70,8 +76,9 @@ const layout = computed<{ placed: Laid[]; links: { from: Laid; to: Laid }[]; wid
   return {
     placed,
     links,
-    width: 48 + (maxDepth + 1) * (WIDTH + GAP_X),
-    height: 48 + maxRows * (HEIGHT + GAP_Y),
+    levels: Array.from({ length: maxDepth + 1 }, (_, i) => i),
+    width: 2 * ORIGIN + (maxDepth + 1) * WIDTH + maxDepth * GAP_X,
+    height: 2 * ORIGIN + maxRows * HEIGHT + (maxRows - 1) * GAP_Y,
   }
 })
 
@@ -82,35 +89,68 @@ const statusOf = (node: GraphNodeDTO) => {
   return resolvableSet.value.has(node.skill) ? 'exportable' : 'no-counterpart'
 }
 
-const colourOf = (state: string) =>
-  state === 'exportable' ? '#1a7f37' : state === 'no-counterpart' ? '#9a6700' : '#0969da'
+// Truncation is per line and each line carries the full value in <title>, so nothing is
+// lost: the counts are the design-system §C9 budgets, not character guesses.
+const clip = (value: string, limit: number) =>
+  value.length > limit ? `${value.slice(0, limit - 1)}…` : value
+
+const toolsLine = (node: GraphNodeDTO) => {
+  const tools = node.tools ?? []
+  if (!tools.length) return ''
+  const budget = 30
+  let out = ''
+  let shown = 0
+  for (const tool of tools) {
+    const next = shown ? `${out}, ${tool}` : tool
+    if (next.length > budget) break
+    out = next
+    shown += 1
+  }
+  if (shown === 0) return clip(tools[0], budget)
+  return shown < tools.length ? `${out} +${tools.length - shown}` : out
+}
 
 const curve = (from: Laid, to: Laid) => {
   const x1 = from.x + WIDTH
   const y1 = from.y + HEIGHT / 2
   const x2 = to.x
   const y2 = to.y + HEIGHT / 2
-  const mid = (x1 + x2) / 2
+  // Control points pushed out by half the gap: without that the two edges leave and enter
+  // at an angle and a straight-ish link reads as a different parent.
+  const mid = x1 + GAP_X / 2
   return `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`
 }
+
+const levelX = (depth: number) => ORIGIN + depth * (WIDTH + GAP_X)
 </script>
 
 <template>
   <div class="dag-wrap">
     <svg :width="layout.width" :height="layout.height" class="dag">
       <defs>
-        <marker id="dag-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3.2" orient="auto">
-          <path d="M0,0 L0,6.4 L7,3.2 z" fill="#d0d7de" />
+        <marker id="dag-arrow" markerWidth="7" markerHeight="6" refX="9" refY="3" orient="auto">
+          <path class="dag-arrow" d="M0,0 L0,6 L6,3 z" />
         </marker>
       </defs>
+
+      <text
+        v-for="depth in layout.levels"
+        :key="`L${depth}`"
+        :x="levelX(depth)"
+        :y="14"
+        class="dag-node__level"
+        font-size="11"
+      >
+        L{{ depth }}
+      </text>
 
       <path
         v-for="(link, i) in layout.links"
         :key="`l${i}`"
         :d="curve(link.from, link.to)"
         fill="none"
-        stroke="#d0d7de"
-        stroke-width="1.4"
+        class="dag-link"
+        stroke-width="1.5"
         marker-end="url(#dag-arrow)"
       />
 
@@ -118,69 +158,34 @@ const curve = (from: Laid, to: Laid) => {
         <rect
           :width="WIDTH"
           :height="HEIGHT"
-          rx="7"
-          fill="#ffffff"
-          :stroke="colourOf(statusOf(item.node))"
-          stroke-width="1.3"
+          rx="6"
+          class="dag-node__body"
+          :class="`is-${statusOf(item.node)}`"
+          stroke-width="1"
         />
-        <rect :width="3.5" :height="HEIGHT" :fill="colourOf(statusOf(item.node))" rx="1.5" />
-        <text x="13" y="20" fill="#1f2328" font-size="12" font-weight="600">
-          {{ item.node.node_id }} · {{ item.node.agent.replace('Agent', '') }}
+        <rect :width="3" :height="HEIGHT" :x="1.5" :rx="3" class="dag-node__bar" :class="`is-${statusOf(item.node)}`" />
+        <text x="14" y="22" class="dag-node__title" font-size="12" font-weight="600">
+          {{ clip(`${item.node.node_id} · ${item.node.agent.replace('Agent', '')}`, 18) }}
+          <title>{{ item.node.node_id }} · {{ item.node.agent }}</title>
         </text>
-        <text x="13" y="37" fill="#57606a" font-size="11" font-family="monospace">
-          {{ item.node.skill.length > 26 ? item.node.skill.slice(0, 25) + '…' : item.node.skill }}
+        <text x="14" y="40" class="dag-node__skill" font-size="11">
+          {{ clip(item.node.skill, 26) }}
+          <title>{{ item.node.skill }}</title>
         </text>
-        <text x="13" y="53" fill="#8c959f" font-size="10" font-family="monospace">
-          → {{ item.node.output_key }}
+        <text x="14" y="58" class="dag-node__output" font-size="11">
+          → {{ clip(item.node.output_key, 24) }}
+          <title>{{ item.node.output_key }}</title>
         </text>
-        <text
-          v-if="item.node.tools?.length"
-          x="13"
-          y="66"
-          fill="#0969da"
-          font-size="9.5"
-          font-family="monospace"
-        >
-          {{ item.node.tools.join(', ') }}
+        <text v-if="item.node.tools?.length" x="14" y="74" class="dag-node__tool" font-size="10">
+          {{ toolsLine(item.node) }}
+          <title>{{ (item.node.tools ?? []).join(', ') }}</title>
         </text>
       </g>
     </svg>
 
     <div class="legend">
-      <span><i style="background: #1a7f37"></i>可回插（主系统有对等技能）</span>
-      <span><i style="background: #9a6700"></i>无对等技能（导出时剔除/融合）</span>
+      <span><i class="legend__swatch legend__swatch--exportable"></i>可回插（主系统有对等技能）</span>
+      <span><i class="legend__swatch legend__swatch--no-counterpart"></i>无对等技能（导出时剔除/融合）</span>
     </div>
   </div>
 </template>
-
-<style scoped>
-.dag-wrap {
-  overflow-x: auto;
-  padding-bottom: 4px;
-}
-
-.dag {
-  display: block;
-}
-
-.legend {
-  display: flex;
-  gap: 18px;
-  font-size: 11.5px;
-  color: var(--text-faint);
-  padding-top: 8px;
-}
-
-.legend span {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.legend i {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  display: inline-block;
-}
-</style>

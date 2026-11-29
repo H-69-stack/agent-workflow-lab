@@ -16,6 +16,7 @@ import {
   type ExportReportDTO,
   type TaskRow,
 } from '../api'
+import { absTime, count, int, isoTitle } from '../format'
 
 const tasks = ref<TaskRow[]>([])
 const taskId = ref('')
@@ -45,6 +46,8 @@ const load = async () => {
 
 const suggestName = () => {
   if (!taskId.value) return
+  // Slug: the main system's id pattern is ^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$, so anything
+  // outside it has to go before the request, not after a 400.
   workflowId.value = `wrl-${taskId.value}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 60)
   name.value = `实验室候选 · ${taskId.value}`
 }
@@ -78,7 +81,7 @@ const downloadUrl = (id: string) => `/api/artifacts/${id}/download`
 
 const importSnippet = computed(() => {
   if (!artifact.value) return ''
-  const wid = artifact.value.workflow?.id ?? 'workflow-id'
+  const wid = artifact.value.workflow?.workflow_id ?? artifact.value.workflow?.id ?? 'workflow-id'
   return [
     '# 1) 把导出的 JSON 提交到主系统（status 会被强制为 draft）',
     `curl -sS -X POST http://127.0.0.1:5000/api/v1/workflows \\`,
@@ -95,18 +98,23 @@ const severityClass = (severity: string) =>
 </script>
 
 <template>
-  <div>
-    <div class="page-head">
-      <div>
-        <h1>回插导出</h1>
-        <div class="hint">
-          把实验室候选翻译成主系统 <code>POST /api/v1/workflows</code> 直接接受的 JSON，并逐项报告
-          <em>哪些能力被映射、哪些被剔除、哪些语义发生了漂移</em>。导出件状态恒为 draft，发布需人工确认。
+  <div class="page">
+    <header class="page-head">
+      <div class="page-head-main">
+        <div>
+          <h1>回插导出</h1>
+          <p class="hint">
+            把实验室候选翻译成主系统 <code>POST /api/v1/workflows</code> 直接接受的 JSON，并逐项报告
+            <em>哪些能力被映射、哪些被剔除、哪些语义发生了漂移</em>。导出件状态恒为 draft，发布需人工确认。
+          </p>
         </div>
       </div>
-    </div>
+    </header>
 
-    <div v-if="failure" class="error-box">{{ failure }}</div>
+    <div v-if="failure" class="alert alert--danger" role="alert">
+      <div class="alert__title">导出失败</div>
+      <div class="alert__body">{{ failure }}</div>
+    </div>
 
     <div class="card">
       <div class="card-head">
@@ -137,12 +145,13 @@ const severityClass = (severity: string) =>
           </select>
         </label>
 
-        <button class="primary" :disabled="busy || !taskId" @click="run">
+        <!-- the page's one primary -->
+        <button class="primary" :disabled="busy || !taskId" :class="{ 'is-loading': busy }" @click="run">
           {{ busy ? '生成中…' : '生成并校验' }}
         </button>
       </div>
 
-      <div class="row" style="margin-top: 10px">
+      <div class="row" style="margin-top: 12px">
         <label class="field" style="flex: 1">
           显示名
           <input v-model="name" style="width: 100%" />
@@ -153,7 +162,7 @@ const severityClass = (severity: string) =>
         </label>
       </div>
 
-      <div class="note" style="margin-top: 10px">
+      <div class="note" style="margin-top: 12px">
         <em>native</em>：把 lab 的“包络特征 → 分类”两步融合成主系统实际存在的
         <code>svm_fault_diagnosis</code>（因为它本身就同时做包络与分类），可执行性最好但会丢掉两步之间的保真注入点。
         <em>structural</em>：保留被测图的边与节点语义，无对等技能的能力会被剔除并记入报告。
@@ -162,7 +171,7 @@ const severityClass = (severity: string) =>
 
     <!-- report -->
     <template v-if="report && artifact">
-      <div class="card" style="margin-top: 14px">
+      <div class="card" style="margin-top: 16px">
         <div class="card-head">
           <h2>
             契约校验
@@ -170,8 +179,10 @@ const severityClass = (severity: string) =>
               {{ report.publishable ? '可发布' : '不可发布' }}
             </span>
           </h2>
-          <span class="caption">
-            error {{ report.counts.error }} · warning {{ report.counts.warning }} · info {{ report.counts.info }}
+          <span class="tagline">
+            <span class="tag tag--num">error {{ int(report.counts.error) }}</span>
+            <span class="tag tag--num">warning {{ int(report.counts.warning) }}</span>
+            <span class="tag tag--num">info {{ int(report.counts.info) }}</span>
           </span>
         </div>
 
@@ -180,123 +191,160 @@ const severityClass = (severity: string) =>
           这里的检查与主系统 <code>_validate_payload</code> 规则一致，但不依赖主系统在路径上。
         </div>
 
-        <table v-if="report.issues.length">
-          <thead>
-            <tr>
-              <th>级别</th>
-              <th>代码</th>
-              <th>节点</th>
-              <th>说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(issue, index) in report.issues" :key="index">
-              <td><span class="badge" :class="severityClass(issue.severity)">{{ issue.severity }}</span></td>
-              <td class="mono" style="font-size: 11px">{{ issue.code }}</td>
-              <td class="mono" style="font-size: 11px">{{ issue.node_id || '—' }}</td>
-              <td class="note" style="color: var(--text-dim)">{{ issue.message }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-else class="empty">无任何问题</div>
-      </div>
-
-      <div class="panel-grid two" style="margin-top: 14px">
-        <div class="card">
-          <div class="card-head">
-            <h2>能力映射（{{ report.mapped.length }}）</h2>
-            <span class="caption">lab 能力 → 主系统 agent · skill</span>
-          </div>
-          <table v-if="report.mapped.length">
+        <div v-if="report.issues.length" class="scroll-x table-viewport">
+          <table>
+            <caption>{{ count(report.issues.length) }} 行</caption>
             <thead>
               <tr>
-                <th>节点</th>
-                <th>lab 能力</th>
-                <th>主系统</th>
+                <th scope="col">级别</th>
+                <th scope="col">代码</th>
+                <th scope="col">节点</th>
+                <th scope="col">说明</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in report.mapped" :key="row.node_id">
-                <td class="mono" style="font-size: 11px">{{ row.node_id }}</td>
-                <td class="mono" style="font-size: 11px">{{ row.lab_capability }}</td>
-                <td class="mono" style="font-size: 11px">
-                  {{ row.main_agent }}<br /><span style="color: var(--text-faint)">{{ row.main_skill }}</span>
+              <tr v-for="(issue, index) in report.issues" :key="index">
+                <td>
+                  <span class="badge badge--sm" :class="severityClass(issue.severity)">{{ issue.severity }}</span>
                 </td>
+                <td class="mono">{{ issue.code }}</td>
+                <td class="mono">{{ issue.node_id || '—' }}</td>
+                <td class="payload">{{ issue.message }}</td>
               </tr>
             </tbody>
           </table>
-          <div v-else class="empty">无</div>
+        </div>
+        <div v-else class="empty">
+          <div class="empty-title">没有任何问题。</div>
+          <div class="empty-hint">这份导出件与主系统的契约完全一致，可以直接提交。</div>
+        </div>
+      </div>
+
+      <div class="panel-grid two" style="margin-top: 16px">
+        <div class="card">
+          <div class="card-head">
+            <h2>能力映射</h2>
+            <span class="tag">{{ int(report.mapped.length) }} 条</span>
+          </div>
+          <div v-if="report.mapped.length" class="scroll-x">
+            <table class="table-compact">
+              <caption>{{ count(report.mapped.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">节点</th>
+                  <th scope="col">lab 能力</th>
+                  <th scope="col">主系统</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in report.mapped" :key="row.node_id">
+                  <th scope="row" class="mono">{{ row.node_id }}</th>
+                  <td class="mono">{{ row.lab_capability }}</td>
+                  <td class="mono">
+                    {{ row.main_agent }}
+                    <div class="subline mono">{{ row.main_skill }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty">
+            <div class="empty-title">没有映射。</div>
+            <div class="empty-hint">这个 profile 下没有任何 lab 能力被翻译成主系统技能。</div>
+          </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>无法导出的能力（{{ report.unmapped.length }}）</h2>
-            <span class="caption">这些节点在原图上真实存在，导出后被剔除</span>
+            <h2>无法导出的能力</h2>
+            <span class="tag">{{ int(report.unmapped.length) }} 条</span>
           </div>
-          <table v-if="report.unmapped.length">
-            <thead>
-              <tr>
-                <th>节点</th>
-                <th>能力</th>
-                <th>原因</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in report.unmapped" :key="row.node_id">
-                <td class="mono" style="font-size: 11px">{{ row.node_id }}</td>
-                <td class="mono" style="font-size: 11px">{{ row.capability }}</td>
-                <td class="note" style="color: var(--text-dim)">{{ row.reason }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-else class="empty">全部能力都有对等技能</div>
+          <div v-if="report.unmapped.length" class="scroll-x">
+            <table class="table-compact">
+              <caption>{{ count(report.unmapped.length) }} 行 · 这些节点在原图上真实存在，导出后被剔除</caption>
+              <thead>
+                <tr>
+                  <th scope="col">节点</th>
+                  <th scope="col">能力</th>
+                  <th scope="col">原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in report.unmapped" :key="row.node_id">
+                  <th scope="row" class="mono">{{ row.node_id }}</th>
+                  <td class="mono">{{ row.capability }}</td>
+                  <td class="payload">{{ row.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty">
+            <div class="empty-title">全部能力都有对等技能。</div>
+            <div class="empty-hint">这个 profile 下没有损失。</div>
+          </div>
         </div>
       </div>
 
-      <div v-if="report.fusions.length || report.dropped_bindings.length" class="card" style="margin-top: 14px">
+      <div
+        v-if="report.fusions.length || report.dropped_bindings.length"
+        class="card"
+        style="margin-top: 16px"
+      >
         <div class="card-head">
           <h2>融合与丢失的绑定</h2>
           <span class="caption">这两类损失不会让发布失败，但会改变语义</span>
         </div>
 
-        <table v-if="report.fusions.length">
-          <thead>
-            <tr>
-              <th>融合节点</th>
-              <th>吸收了</th>
-              <th>替换为</th>
-              <th>保真影响</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(fusion, index) in report.fusions" :key="index">
-              <td class="mono" style="font-size: 11px">{{ fusion.fused_node_id }}</td>
-              <td class="mono" style="font-size: 11px">{{ fusion.absorbed.join(', ') }}</td>
-              <td class="mono" style="font-size: 11px">{{ fusion.capability }}</td>
-              <td class="note" style="color: var(--warn)">{{ fusion.fidelity_note }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="report.fusions.length" class="scroll-x">
+          <table class="table-compact">
+            <caption>{{ count(report.fusions.length) }} 行</caption>
+            <thead>
+              <tr>
+                <th scope="col">融合节点</th>
+                <th scope="col">吸收了</th>
+                <th scope="col">替换为</th>
+                <th scope="col">保真影响</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(fusion, index) in report.fusions" :key="index">
+                <th scope="row" class="mono">{{ fusion.fused_node_id }}</th>
+                <td class="mono">{{ fusion.absorbed.join(', ') }}</td>
+                <td class="mono">{{ fusion.capability }}</td>
+                <td class="payload">
+                  <span class="badge badge--sm blocked">语义漂移</span>
+                  {{ fusion.fidelity_note }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
-        <table v-if="report.dropped_bindings.length" style="margin-top: 10px">
-          <thead>
-            <tr>
-              <th>节点</th>
-              <th>输入</th>
-              <th>被删掉的引用</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(binding, index) in report.dropped_bindings" :key="index">
-              <td class="mono" style="font-size: 11px">{{ binding.node_id }}</td>
-              <td class="mono" style="font-size: 11px">{{ binding.input }}</td>
-              <td class="mono" style="font-size: 11px; color: var(--warn)">{{ binding.reference }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="report.dropped_bindings.length" class="scroll-x" style="margin-top: 12px">
+          <table class="table-compact">
+            <caption>{{ count(report.dropped_bindings.length) }} 行</caption>
+            <thead>
+              <tr>
+                <th scope="col">节点</th>
+                <th scope="col">输入</th>
+                <th scope="col">被删掉的引用</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(binding, index) in report.dropped_bindings" :key="index">
+                <th scope="row" class="mono">{{ binding.node_id }}</th>
+                <td class="mono">{{ binding.input }}</td>
+                <td class="mono">
+                  <span class="badge badge--sm blocked">丢失</span>
+                  {{ binding.reference }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <div class="card" style="margin-top: 14px">
+      <div class="card" style="margin-top: 16px">
         <div class="card-head">
           <h2>导出件</h2>
           <span class="caption">
@@ -305,73 +353,63 @@ const severityClass = (severity: string) =>
           </span>
         </div>
 
-        <div class="row" style="margin-bottom: 10px">
-          <span class="badge">{{ artifact.workflow?.status }}</span>
-          <span class="badge">{{ artifact.workflow?.nodes?.length ?? 0 }} 节点</span>
-          <span class="badge">inputs {{ artifact.workflow?.inputs?.length ?? 0 }}</span>
-          <span class="badge">outputs {{ artifact.workflow?.outputs?.length ?? 0 }}</span>
+        <div class="tagline" style="margin-bottom: 12px">
+          <span class="tag">{{ artifact.workflow?.status }}</span>
+          <span class="tag tag--num">{{ int(artifact.workflow?.nodes?.length) }} 节点</span>
+          <span class="tag tag--num">inputs {{ int(artifact.workflow?.inputs?.length) }}</span>
+          <span class="tag tag--num">outputs {{ int(artifact.workflow?.outputs?.length) }}</span>
         </div>
 
         <div class="note" style="margin-bottom: 8px">
           导入方法（主系统与本系统分别启动，实验室不直接写入主系统配置目录）：
         </div>
-        <pre class="snippet">{{ importSnippet }}</pre>
+        <pre class="code-block">{{ importSnippet }}</pre>
 
         <details style="margin-top: 12px">
-          <summary style="cursor: pointer; color: var(--text-dim); font-size: 12.5px">展开完整 JSON</summary>
-          <pre class="snippet" style="max-height: 420px">{{ JSON.stringify(artifact.workflow, null, 2) }}</pre>
+          <summary class="summary-toggle">展开完整 JSON</summary>
+          <pre class="code-block" style="max-height: 420px">{{ JSON.stringify(artifact.workflow, null, 2) }}</pre>
         </details>
       </div>
     </template>
 
     <!-- stored artifacts -->
-    <div class="card" style="margin-top: 14px">
+    <div class="card" style="margin-top: 16px">
       <div class="card-head">
         <h2>已导出的产物</h2>
-        <span class="caption">{{ artifacts.length }} 个</span>
+        <span class="caption">{{ count(artifacts.length) }} 个</span>
       </div>
 
-      <div v-if="!artifacts.length" class="empty">还没有导出过。</div>
-      <table v-else>
-        <thead>
-          <tr>
-            <th>产物</th>
-            <th>profile</th>
-            <th>workflow_id</th>
-            <th class="num">节点</th>
-            <th>时间</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in artifacts" :key="row.artifact_id">
-            <td class="mono" style="font-size: 11px">{{ row.artifact_id }}</td>
-            <td><span class="badge">{{ row.evidence?.export_profile ?? '—' }}</span></td>
-            <td class="mono" style="font-size: 11px">{{ row.workflow?.id ?? '—' }}</td>
-            <td class="num">{{ row.workflow?.nodes?.length ?? 0 }}</td>
-            <td class="mono" style="font-size: 11px; color: var(--text-faint)">{{ row.created_at }}</td>
-            <td>
-              <a :href="downloadUrl(row.artifact_id)" download>下载</a>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-if="!artifacts.length" class="empty">
+        <div class="empty-title">还没有导出过。</div>
+        <div class="empty-hint">选一个任务，按「生成并校验」——导出件状态恒为 draft，不会自动进生产。</div>
+      </div>
+      <div v-else class="scroll-x table-viewport">
+        <table class="table-compact">
+          <caption>{{ count(artifacts.length) }} 行</caption>
+          <thead>
+            <tr>
+              <th scope="col">产物</th>
+              <th scope="col">profile</th>
+              <th scope="col">workflow_id</th>
+              <th scope="col" class="num">节点</th>
+              <th scope="col">时间</th>
+              <th scope="col">下载</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in artifacts" :key="row.artifact_id">
+              <th scope="row" class="cell-id">{{ row.artifact_id }}</th>
+              <td><span class="tag">{{ row.evidence?.export_profile ?? '—' }}</span></td>
+              <td class="mono">
+                {{ row.workflow?.workflow_id ?? row.workflow?.id ?? '—' }}
+              </td>
+              <td class="num">{{ int(row.workflow?.nodes?.length) }}</td>
+              <td class="mono" :title="isoTitle(row.created_at)">{{ absTime(row.created_at) }}</td>
+              <td><a :href="downloadUrl(row.artifact_id)" download>下载</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.snippet {
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
-  padding: 10px 12px;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--text-dim);
-  overflow: auto;
-  white-space: pre;
-  margin: 0;
-  line-height: 1.6;
-}
-</style>

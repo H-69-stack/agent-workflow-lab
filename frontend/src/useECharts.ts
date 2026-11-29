@@ -13,6 +13,9 @@
  * The import list is explicit (``echarts/core`` + only the charts/components the views
  * actually use) so the 1.1 MB ``ExperimentDetail`` chunk is not shipped for charts we never
  * render.  Adding a new chart type means registering it here.
+ *
+ * Colours come from ``tokens.ts`` only: canvas cannot resolve ``var(--token)``, and a second
+ * hand-maintained colour table drifts from ``styles.css`` the first time a value changes.
  */
 import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import * as echarts from 'echarts/core'
@@ -27,6 +30,7 @@ import {
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { ECharts, EChartsCoreOption } from 'echarts/core'
+import { buildChartTheme, buildEchartsTheme, refreshTokens } from './tokens'
 
 echarts.use([
   BarChart,
@@ -43,7 +47,40 @@ echarts.use([
   CanvasRenderer,
 ])
 
-export function useECharts(option: Ref<EChartsCoreOption | null>, height = 280) {
+const THEME_NAME = 'wrl'
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+let themeReady = false
+
+/**
+ * Register the shared theme lazily, on the first chart.
+ *
+ * Lazy because ``styles.css`` may not be applied when this module evaluates (Vite injects
+ * CSS from JS in dev): reading the tokens at first-paint time is the only moment the
+ * `:root` values are guaranteed to exist.
+ */
+const ensureTheme = (): void => {
+  if (themeReady) return
+  refreshTokens()
+  const theme = buildEchartsTheme()
+  // A data update must never replay bar growth (design-system.md B4); with reduced motion
+  // the initial draw must not animate either.
+  echarts.registerTheme(
+    THEME_NAME,
+    prefersReducedMotion() ? { ...theme, animationDuration: 0, animationDurationUpdate: 0 } : theme,
+  )
+  themeReady = true
+}
+
+/**
+ * @param option   Reactive option object; a deep watch re-applies it.
+ * @param height   Pixels. Callers pick from --chart-h-1/2/3 (240 / 300 / 340).
+ */
+export function useECharts(option: Ref<EChartsCoreOption | null>, height = 300) {
   const host = ref<HTMLElement | null>(null)
   let chart: ECharts | null = null
   let observer: ResizeObserver | null = null
@@ -70,7 +107,8 @@ export function useECharts(option: Ref<EChartsCoreOption | null>, height = 280) 
         return
       }
       if (chart) return
-      chart = echarts.init(element, undefined, { renderer: 'canvas' })
+      ensureTheme()
+      chart = echarts.init(element, THEME_NAME, { renderer: 'canvas' })
       element.style.height = `${height}px`
       observer = new ResizeObserver(() => chart?.resize())
       observer.observe(element)
@@ -83,29 +121,21 @@ export function useECharts(option: Ref<EChartsCoreOption | null>, height = 280) 
 
   onBeforeUnmount(disposeChart)
 
-  return { host }
+  return {
+    host,
+    /**
+     * Exposed on top of ResizeObserver: a panel that flips from ``display:none`` to visible
+     * keeps its old width for one frame, and ``v-show`` tab switches need a nudge.
+     */
+    resize: () => chart?.resize(),
+    dispose: disposeChart,
+  }
 }
 
-/** Shared light theme fragment, so every chart agrees on grid, axis and tooltip styling. */
-export const theme = {
-  backgroundColor: 'transparent',
-  textStyle: { color: '#57606a', fontSize: 11 },
-  grid: { left: 52, right: 22, top: 32, bottom: 42, containLabel: true },
-  axisLine: { lineStyle: { color: '#d0d7de' } },
-  splitLine: { lineStyle: { color: '#e8ecf0' } },
-  tooltip: {
-    backgroundColor: '#ffffff',
-    borderColor: '#d0d7de',
-    textStyle: { color: '#1f2328', fontSize: 12 },
-  },
-  legend: { textStyle: { color: '#57606a', fontSize: 11 }, icon: 'roundRect', itemHeight: 8 },
-}
+/**
+ * @deprecated Kept under the old name because views import it; identical to `chartTheme`.
+ * New code should spread `chartTheme` (or rely on the registered theme) instead.
+ */
+export const theme = buildChartTheme()
 
-export const palette = {
-  accent: '#0969da',
-  good: '#1a7f37',
-  warn: '#9a6700',
-  bad: '#cf222e',
-  ref: '#8250df',
-  dim: '#8c959f',
-}
+export { palette, chartTheme, C, heatColor, heatTextColor } from './tokens'

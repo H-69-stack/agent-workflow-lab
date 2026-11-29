@@ -14,6 +14,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, ApiError, streamEvents, type ExperimentRow, type LadderRung, type TaskRow } from '../api'
+import { absTime, count, cost, int, isoTitle, pct } from '../format'
 
 const router = useRouter()
 
@@ -29,6 +30,9 @@ const name = ref('')
 const taskLimit = ref(12)
 const dataset = ref('')
 const analysisPath = ref('fft_envelope')
+
+/** Catalog rows, so the option list cannot drift from the backend's own set. */
+const analysisPaths = ref<{ key: string; steps: string[]; feeds: string[] }[]>([])
 const selectedLevels = ref<string[]>([])
 const starting = ref(false)
 const startError = ref('')
@@ -54,6 +58,12 @@ const ARMS = [
   { key: 'independent_ucb', label: 'Independent-UCB', hint: '无转移（去结构消融）' },
 ]
 
+const CHANNELS = [
+  { key: 'instrument' as const, label: 'M · 评测器检验' },
+  { key: 'fidelity' as const, label: 'F · 保真阶梯' },
+  { key: 'search' as const, label: 'S/A · 工作流搜索' },
+]
+
 const referenceLevel = computed(() => ladder.value.find((r) => r.operator === 'none')?.level_id ?? '')
 
 const load = async () => {
@@ -65,7 +75,14 @@ const load = async () => {
     datasets.value = (status.taskset?.datasets as Record<string, number>) ?? {}
     labelledCount.value = Number(status.taskset?.labelled_count ?? 0)
     selectedLevels.value = ladder.value.map((r) => r.level_id)
-    analysisPath.value = (catalog.analysis_paths?.[0]?.key as string) ?? 'fft_envelope'
+    analysisPaths.value = (catalog.analysis_paths ?? []) as typeof analysisPaths.value
+    // Default to a path that feeds `fault_diagnosis`.  `analysis_paths[0]` is `fft_only`,
+    // which produces no `features_74` — picking it by position means the very first run a
+    // user starts returns nothing but blocked label checks, and nothing on screen says why.
+    analysisPath.value =
+      analysisPaths.value.find((item) => item.feeds?.includes('features_74'))?.key ??
+      analysisPaths.value[0]?.key ??
+      'fft_envelope'
     experiments.value = rows.experiments
     if (!name.value) name.value = defaultName(kind.value)
     // Search runs score on the label channel, so only tasks that carry a label check are
@@ -99,6 +116,44 @@ const toggleLevel = (id: string) => {
     : [...selectedLevels.value, id]
 }
 
+/**
+ * What this form is about to do, stated before the button is pressed.
+ *
+ * The cost of an F run is tasks × rungs real executions, and getting that wrong (a 74-task
+ * sweep when you meant 12) is only discovered after it finishes.  The limit is also clamped
+ * here so the number shown is the number the server will accept.
+ */
+const taskLimitClamped = computed(() => {
+  const max = Math.max(1, labelledCount.value || 999)
+  const asked = Math.max(1, Number(taskLimit.value) || 1)
+  return Math.min(asked, max)
+})
+
+const willRun = computed(() => {
+  if (kind.value === 'search') {
+    const taskCount = searchTask.value ? 1 : taskLimitClamped.value
+    const arms = compareArms.value ? ARMS.length : 1
+    return { tasks: taskCount, rungs: arms, total: taskCount * arms, unit: '臂' }
+  }
+  if (kind.value === 'fidelity') {
+    return {
+      tasks: taskLimitClamped.value,
+      rungs: selectedLevels.value.length,
+      total: taskLimitClamped.value * selectedLevels.value.length,
+      unit: '档位',
+    }
+  }
+  return { tasks: taskLimitClamped.value, rungs: 1, total: taskLimitClamped.value, unit: '档位' }
+})
+
+const canStart = computed(
+  () =>
+    !starting.value &&
+    taskLimitClamped.value >= 1 &&
+    (kind.value !== 'fidelity' || selectedLevels.value.length >= 2) &&
+    (kind.value !== 'search' || (budget.value >= 1 && maxRounds.value >= 1)),
+)
+
 const start = async () => {
   starting.value = true
   startError.value = ''
@@ -109,7 +164,7 @@ const start = async () => {
         ? {
             name: name.value || 'search-run',
             task_id: searchTask.value || null,
-            task_limit: searchTask.value ? null : taskLimit.value,
+            task_limit: searchTask.value ? null : taskLimitClamped.value,
             dataset: dataset.value || null,
             algorithm: algorithm.value,
             budget: budget.value,
@@ -119,7 +174,7 @@ const start = async () => {
           }
         : {
             name: name.value || `${kind.value}-run`,
-            task_limit: taskLimit.value,
+            task_limit: taskLimitClamped.value,
             dataset: dataset.value || null,
             analysis_path: analysisPath.value,
             ...(kind.value === 'fidelity' ? { level_ids: selectedLevels.value } : {}),
@@ -171,38 +226,48 @@ const start = async () => {
   }
 }
 
+/**
+ * 任务数：优先用这次运行**实际覆盖**的任务数。
+ * `config.task_limit` 是请求值，未设时是 null——早期直接印“全部”，让一列数字里混进一个词，
+ * 而且它说的是“要跑多少”而不是“跑了多少”。
+ */
+const taskCountLabel = (row: ExperimentRow): string => {
+  const covered = row.summary?.tasks
+  if (typeof covered === 'number') return int(covered)
+  if (Array.isArray(covered)) return int(covered.length)
+  const asked = row.config?.task_limit
+  return typeof asked === 'number' ? int(asked) : '全部'
+}
+
 const statusClass = (status: string) =>
   ({ completed: 'pass', failed: 'fail', running: 'running', queued: 'queued' })[status] ?? ''
 </script>
 
-<style scoped>
-/* The reference rung's button is disabled on purpose (it is always included), but the
-   global ``button:disabled { opacity: .45 }`` made its own "参考" badge unreadable.
-   Keep it visibly inert while staying legible. */
-button.rung-fixed:disabled {
-  opacity: 1;
-  background: rgba(130, 80, 223, 0.08);
-  border-color: rgba(130, 80, 223, 0.45);
-  color: var(--ref);
-  cursor: default;
-}
-</style>
-
 <template>
-  <div>
-    <div class="page-head">
-      <div>
-        <h1>实验台</h1>
-        <div class="hint">
-          三条通道：<em>M（尺子）</em>检验评测器本身是否还能测量，<em>F（保真）</em>检验在更低成本下评测结论是否仍然成立，
-          <em>S/A（搜索）</em>在候选空间上花预算找正确工作流并比较四臂谁更快。
-          每次实验的每个事件都落库，刷新页面不会丢进度。
+  <div class="page">
+    <header class="page-head">
+      <div class="page-head-main">
+        <div>
+          <h1>实验台</h1>
+          <p class="hint">
+            三条通道：<em>M（尺子）</em>检验评测器本身是否还能测量，<em>F（保真）</em>检验在更低成本下评测结论是否仍然成立，
+            <em>S/A（搜索）</em>在候选空间上花预算找正确工作流并比较四臂谁更快。
+            每次实验的每个事件都落库，刷新页面不会丢进度。
+          </p>
         </div>
       </div>
-      <button :disabled="loading" @click="load">刷新</button>
-    </div>
+      <div class="page-actions">
+        <button type="button" :disabled="loading" @click="load">刷新</button>
+      </div>
+    </header>
 
-    <div v-if="failure" class="error-box">{{ failure }}</div>
+    <div v-if="failure" class="alert alert--danger" role="alert">
+      <div class="alert__title">实验列表没取到</div>
+      <div class="alert__body">{{ failure }}</div>
+      <div class="alert__actions">
+        <button type="button" @click="load">重试</button>
+      </div>
+    </div>
 
     <div class="card">
       <div class="card-head">
@@ -210,24 +275,32 @@ button.rung-fixed:disabled {
         <span class="caption">M / F / S/A 通道 · 真实执行，无 mock</span>
       </div>
 
-      <div class="row" style="margin-bottom: 12px">
-        <button :class="{ primary: kind === 'instrument' }" @click="kind = 'instrument'">
-          M · 评测器检验
+      <!-- channel: mutually exclusive, so segmented — and never a primary button, because
+           "which channel am I in" is state, not the page's one action -->
+      <div class="segmented" role="group" aria-label="通道">
+        <button
+          v-for="channel in CHANNELS"
+          :key="channel.key"
+          type="button"
+          class="segmented__item"
+          :class="{ 'is-selected': kind === channel.key }"
+          :aria-pressed="kind === channel.key"
+          @click="kind = channel.key"
+        >
+          {{ channel.label }}
         </button>
-        <button :class="{ primary: kind === 'fidelity' }" @click="kind = 'fidelity'">
-          F · 保真阶梯
-        </button>
-        <button :class="{ primary: kind === 'search' }" @click="kind = 'search'">
-          S/A · 工作流搜索
-        </button>
-        <span class="spacer"></span>
-        <span class="note">
-          {{ kind === 'instrument'
-            ? '所有任务跑同一候选（全保真），报告覆盖率与准确率——看 blocked 是否吞掉了整个运行'
-            : kind === 'fidelity'
-              ? '逐档 × 逐任务真实执行，报告每档的 ρ / flip / CR 与两两翻转矩阵'
-              : '在候选空间上花预算搜索，比较四个算法“第一次拿到可验证正确结论前烧掉多少预算”' }}
-        </span>
+      </div>
+
+      <div class="note" style="margin: 10px 0 14px">
+        <template v-if="kind === 'instrument'">
+          所有任务跑同一候选（全保真），报告覆盖率与准确率——看 blocked 是否吞掉了整个运行
+        </template>
+        <template v-else-if="kind === 'fidelity'">
+          逐档 × 逐任务真实执行，报告每档的 ρ / flip / CR 与两两翻转矩阵
+        </template>
+        <template v-else>
+          在候选空间上花预算搜索，比较四个算法“第一次拿到可验证正确结论前烧掉多少预算”
+        </template>
       </div>
 
       <div v-if="kind === 'search'" class="row" style="margin-bottom: 12px; align-items: flex-end">
@@ -253,22 +326,25 @@ button.rung-fixed:disabled {
           <input v-model.number="maxCandidates" type="number" min="8" max="200" style="width: 84px" />
         </label>
         <label class="field">
-          <span>
-            <input v-model="compareArms" type="checkbox" style="width: auto" />
+          <span class="row" style="gap: 6px">
+            <input v-model="compareArms" type="checkbox" />
             四臂对比
           </span>
         </label>
       </div>
 
       <div v-if="kind === 'search'" style="margin-bottom: 12px">
-        <div class="note" style="margin-bottom: 6px">
-          算法{{ compareArms ? '（四臂对比时全部跑，此处选择被忽略）' : '' }}
+        <div class="form-hint-live">
+          算法：{{ compareArms ? '四臂全跑（此处选择被忽略）' : ARMS.find((a) => a.key === algorithm)?.hint }}
         </div>
-        <div class="row">
+        <div class="segmented" role="group" aria-label="算法臂">
           <button
             v-for="arm in ARMS"
             :key="arm.key"
-            :class="{ primary: algorithm === arm.key }"
+            type="button"
+            class="segmented__item"
+            :class="{ 'is-selected': algorithm === arm.key }"
+            :aria-pressed="algorithm === arm.key"
             :disabled="compareArms"
             :title="arm.hint"
             @click="algorithm = arm.key"
@@ -278,7 +354,7 @@ button.rung-fixed:disabled {
         </div>
         <div class="note" style="margin-top: 8px">
           留空单任务时，任务数上限取<em>前 N 个带 label 的任务</em>——这与论文里那 17 个「空间非平坦」
-          任务不是同一个样本，要复现 17 任务表请用 <code>_sweep_publish.py</code>。
+          任务不是同一个样本，要复现 17 任务表请用 <code>backend/scripts/arm_sweep.py</code>。
           预算只计<em>搜索轮次</em>；标定成本每任务只测一次并单独报告。
           默认 60 / 400 是实测出来的：30 / 20 时轮数上限在所有任务上先于预算绑定，四臂花掉完全相同的预算，
           表格里四列一样的数字什么都比不出来。
@@ -290,130 +366,172 @@ button.rung-fixed:disabled {
           实验名
           <input
             v-model="name"
-            :placeholder="kind === 'search' ? 'search-run' : 'fidelity-run'"
+            :placeholder="defaultName(kind)"
             style="width: 190px"
           />
         </label>
 
         <label class="field">
           任务数上限
-          <input v-model.number="taskLimit" type="number" min="1" :max="Math.max(1, labelledCount)" style="width: 96px" />
+          <input
+            v-model.number="taskLimit"
+            type="number"
+            min="1"
+            :max="Math.max(1, labelledCount)"
+            style="width: 96px"
+            :aria-invalid="taskLimitClamped !== Number(taskLimit)"
+          />
         </label>
 
         <label class="field">
           数据集
           <select v-model="dataset" style="width: 130px">
             <option value="">全部</option>
-            <option v-for="(count, key) in datasets" :key="key" :value="key">{{ key }}（{{ count }}）</option>
+            <option v-for="(n, key) in datasets" :key="key" :value="key">{{ key }}（{{ n }}）</option>
           </select>
         </label>
 
         <label v-if="kind !== 'search'" class="field">
           分析路径
-          <select v-model="analysisPath" style="width: 150px">
-            <option value="fft_envelope">fft_envelope</option>
-            <option value="envelope">envelope</option>
-            <option value="fft_peaks">fft_peaks</option>
-            <option value="envelope_peaks">envelope_peaks</option>
-            <option value="fft_only">fft_only</option>
+          <select v-model="analysisPath" style="width: 190px">
+            <option v-for="item in analysisPaths" :key="item.key" :value="item.key">
+              {{ item.key }}{{ item.feeds?.includes('features_74') ? '' : '（到不了诊断）' }}
+            </option>
           </select>
         </label>
 
-        <button class="primary" :disabled="starting" @click="start">
+        <span class="spacer"></span>
+
+        <!-- the page's one primary -->
+        <button class="primary" :disabled="!canStart" :class="{ 'is-loading': starting }" @click="start">
           {{ starting ? '启动中…' : '开始实验' }}
         </button>
       </div>
 
+      <!-- what this will cost, before it is spent -->
+      <div class="form-hint-live" style="margin-top: 10px">
+        将执行 <b>{{ int(willRun.tasks) }}</b> 个任务 × <b>{{ int(willRun.rungs) }}</b> {{ willRun.unit }} =
+        <b>{{ int(willRun.total) }}</b> 次真实执行
+        <template v-if="kind === 'search'">（另加每任务一次的阶梯标定，不计入预算）</template>
+        <template v-else-if="willRun.tasks >= (labelledCount || 999)">
+          · 已用满带 label 的任务数
+        </template>
+      </div>
+      <div
+        v-if="taskLimitClamped !== Number(taskLimit)"
+        class="field-error"
+        role="status"
+        style="margin-top: 6px"
+      >
+        任务数上限被钳到 {{ int(taskLimitClamped) }}：只有带 label 的任务能产出 label 判定。
+      </div>
+
       <div v-if="kind === 'fidelity'" style="margin-top: 14px">
-        <div class="note" style="margin-bottom: 6px">
+        <div class="form-hint-live" style="margin-bottom: 8px">
           保真档位（成本与秩<em>故意不单调</em>；参考档必须包含，它是所有相关性的基线）
         </div>
+        <!-- multi-select: toggle-tile; the reference rung is locked, not greyed out -->
         <div class="row">
           <button
             v-for="rung in ladder"
             :key="rung.level_id"
-            :class="{ primary: selectedLevels.includes(rung.level_id), 'rung-fixed': rung.level_id === referenceLevel }"
+            type="button"
+            class="toggle-tile"
+            :class="{
+              'is-selected': selectedLevels.includes(rung.level_id),
+              locked: rung.level_id === referenceLevel,
+            }"
             :disabled="rung.level_id === referenceLevel"
+            :aria-pressed="selectedLevels.includes(rung.level_id)"
             :title="`${rung.description}（成本 ${rung.estimated_cost}×）`"
             @click="toggleLevel(rung.level_id)"
           >
-            {{ rung.level_id }}
-            <span style="opacity: 0.65; font-family: var(--mono); font-size: 11px">
-              {{ rung.operator }} · {{ rung.estimated_cost }}×
+            <span class="toggle-tile__title">
+              {{ rung.level_id }}
+              <span class="tag tag--sm">{{ rung.operator }} · {{ cost(rung.estimated_cost) }}</span>
+              <span v-if="rung.level_id === referenceLevel" class="badge badge--sm ref">参考</span>
             </span>
-            <span v-if="rung.level_id === referenceLevel" class="badge ref" style="margin-left: 5px">参考</span>
           </button>
         </div>
       </div>
 
-      <div v-if="startError" class="error-box" style="margin-top: 12px; margin-bottom: 0">
-        {{ startError }}
+      <div v-if="startError" class="alert alert--danger" role="alert" style="margin-top: 14px">
+        <div class="alert__title">没能启动</div>
+        <div class="alert__body">{{ startError }}</div>
       </div>
 
-      <div v-if="progress" class="note" style="margin-top: 10px">
-        进行中：{{ progress.done }}<span v-if="progress.total"> / {{ progress.total }}</span> · {{ progress.note }}
+      <div v-if="progress" class="progress-meta" style="margin-top: 12px">
+        进行中：{{ int(progress.done) }}<span v-if="progress.total"> / {{ int(progress.total) }}</span> ·
+        <span class="mono">{{ progress.note }}</span>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <h2>实验记录</h2>
-        <span class="caption">{{ experiments.length }} 条</span>
+        <span class="caption">{{ count(experiments.length) }} 条</span>
       </div>
 
-      <div v-if="!experiments.length && !loading" class="empty">还没有实验。上面选一种通道开始。</div>
+      <div v-if="loading && !experiments.length" class="sk sk--table"></div>
 
-      <table v-else>
-        <thead>
-          <tr>
-            <th>实验</th>
-            <th>通道</th>
-            <th>状态</th>
-            <th>任务</th>
-            <th>摘要</th>
-            <th>创建时间</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in experiments" :key="row.experiment_id">
-            <td>
-              <RouterLink :to="`/experiments/${row.experiment_id}`">{{ row.name }}</RouterLink>
-              <div class="mono" style="color: var(--text-faint); font-size: 11px">
-                {{ row.experiment_id }}
-              </div>
-            </td>
-            <td>
-              <span class="badge">{{ row.kind }}</span>
-            </td>
-            <td>
-              <span class="badge" :class="statusClass(row.status)">{{ row.status }}</span>
-            </td>
-            <td class="num">{{ row.config?.task_limit ?? '全部' }}</td>
-            <td style="max-width: 340px">
-              <span v-if="row.error" style="color: var(--bad)">{{ row.error.slice(0, 110) }}</span>
-              <span v-else-if="row.kind === 'fidelity' && row.summary?.rungs" class="note">
-                {{ row.summary.rungs.length }} 档 · 参考 {{ row.summary.reference_level }} ·
-                {{ row.summary.tasks }} 任务
-              </span>
-              <span v-else-if="row.kind === 'instrument' && row.summary?.instrument" class="note">
-                coverage {{ row.summary.instrument.coverage }} · acc {{ row.summary.instrument.accuracy }}
-              </span>
-              <span v-else-if="row.kind === 'search' && row.summary?.comparison" class="note">
-                {{ row.summary.arms?.length }} 臂 · {{ row.summary.tasks?.length }} 任务 ·
-                {{ row.summary.comparison.by_arm?.[0]?.arm }} 最快
-                {{ row.summary.comparison.by_arm?.[0]?.mean_cost_to_first_correct ?? '—' }}
-              </span>
-              <span v-else-if="row.kind === 'search'" class="note">
-                搜索 · {{ row.summary?.tasks?.length ?? 0 }} 任务
-              </span>
-              <span v-else class="note">—</span>
-            </td>
-            <td class="mono" style="color: var(--text-faint); font-size: 11px">
-              {{ row.created_at?.replace('T', ' ').slice(0, 19) }}
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else-if="!experiments.length" class="empty">
+        <div class="empty-title">还没有实验记录。</div>
+        <div class="empty-hint">在上面选一条通道，按「开始实验」——M 通道约 20 秒，F 通道 37 任务约 17 秒，S/A 单任务约 2 分钟。</div>
+      </div>
+
+      <div v-else class="scroll-x table-viewport">
+        <table class="table-compact">
+          <caption>{{ count(experiments.length) }} 行，按创建时间倒序</caption>
+          <thead>
+            <tr>
+              <th scope="col">实验</th>
+              <th scope="col">通道</th>
+              <th scope="col">状态</th>
+              <th scope="col" class="num">任务</th>
+              <th scope="col">摘要</th>
+              <th scope="col">创建时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in experiments" :key="row.experiment_id">
+              <th scope="row">
+                <RouterLink :to="`/experiments/${row.experiment_id}`">{{ row.name }}</RouterLink>
+                <div class="subline cell-id" style="font-size: var(--fs-2xs)">{{ row.experiment_id }}</div>
+              </th>
+              <td>
+                <span class="tag">{{ row.kind }}</span>
+              </td>
+              <td>
+                <span class="badge badge--sm" :class="statusClass(row.status)">{{ row.status }}</span>
+              </td>
+              <td class="num">{{ taskCountLabel(row) }}</td>
+              <!-- audit payload: wraps in full, never truncated to a prefix -->
+              <td class="payload">
+                <span v-if="row.error" class="badge badge--sm fail">失败</span>
+                <template v-if="row.error">{{ row.error }}</template>
+                <template v-else-if="row.kind === 'fidelity' && row.summary?.rungs">
+                  {{ int(row.summary.rungs.length) }} 档 · 参考 {{ row.summary.reference_level }} ·
+                  {{ int(row.summary.tasks) }} 任务
+                </template>
+                <template v-else-if="row.kind === 'instrument' && row.summary?.instrument">
+                  覆盖率 {{ pct(row.summary.instrument.coverage) }} · 准确率
+                  {{ pct(row.summary.instrument.accuracy) }}
+                </template>
+                <template v-else-if="row.kind === 'search' && row.summary?.comparison">
+                  {{ int(row.summary.arms?.length) }} 臂 · {{ int(row.summary.tasks?.length) }} 任务 ·
+                  {{ row.summary.comparison.by_arm?.[0]?.arm }} 最快
+                  {{ cost(row.summary.comparison.by_arm?.[0]?.mean_cost_to_first_correct) }}
+                </template>
+                <template v-else-if="row.kind === 'search'">
+                  搜索 · {{ int(row.summary?.tasks?.length ?? 0) }} 任务
+                </template>
+                <span v-else class="subline">没有摘要</span>
+              </td>
+              <td class="mono" :title="isoTitle(row.created_at)">{{ absTime(row.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>

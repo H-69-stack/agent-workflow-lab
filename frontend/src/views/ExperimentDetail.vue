@@ -1,13 +1,17 @@
 <script setup lang="ts">
 /**
- * One experiment, six views onto it.
+ * One experiment, one channel at a time.
  *
  * The order is the argument: first *what the ladder measured* (rho, flip rate), then *how
  * the rungs relate* (heatmap), then *where the cost buys accuracy*, then *what actually
- * happened* (per-task outcomes and the event timeline).  A reader who stops after the
- * first table still has the headline; a reader who continues can audit it.
+ * happened* (per-task outcomes and the event timeline).  A reader who stops after the first
+ * table still has the headline; a reader who continues can audit it.
+ *
+ * Tabs are generated per channel (ux-spec §A3) and remembered in `?view=`, because a
+ * reader who reloads or shares a link expects to land on the same angle they were reading.
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import type { EChartsCoreOption } from 'echarts/core'
 import {
   api,
@@ -18,9 +22,27 @@ import {
   type SearchRoundsPayload,
   type SearchSummary,
 } from '../api'
-import { useECharts, theme, palette } from '../useECharts'
+import { useECharts } from '../useECharts'
+import EventTimeline from '../components/EventTimeline.vue'
+import { C, heatColor, heatTextColor, palette } from '../tokens'
+import {
+  absTime,
+  cost,
+  count,
+  dur,
+  eventLabel,
+  flip3,
+  int,
+  isoTitle,
+  pct,
+  post4,
+  ratio2,
+} from '../format'
 
 const props = defineProps<{ id: string }>()
+
+const route = useRoute()
+const router = useRouter()
 
 const experiment = ref<ExperimentRow | null>(null)
 const fidelity = ref<FidelityTable | null>(null)
@@ -31,14 +53,31 @@ const searchTaskId = ref('')
 const searchArm = ref('')
 const observations = ref<Record<string, any>[]>([])
 const events = ref<{ seq: number; type: string; payload: any; created_at: string }[]>([])
-const tab = ref(0)
+const view = ref<string>(typeof route.query.view === 'string' ? route.query.view : '')
 const failure = ref('')
+/** A (task, arm) the run never reached is a normal miss, not a page-level failure. */
+const roundsError = ref('')
 const loading = ref(true)
 let dispose: (() => void) | null = null
+
+const reset = () => {
+  experiment.value = null
+  fidelity.value = null
+  instrument.value = null
+  searchReport.value = null
+  searchRounds.value = null
+  searchTaskId.value = ''
+  searchArm.value = ''
+  observations.value = []
+  events.value = []
+  failure.value = ''
+  roundsError.value = ''
+}
 
 const load = async () => {
   loading.value = true
   failure.value = ''
+  roundsError.value = ''
   try {
     experiment.value = await api.experiment(props.id)
     const kind = experiment.value.kind
@@ -68,20 +107,42 @@ const load = async () => {
 
 const loadRounds = async () => {
   if (!searchTaskId.value || !searchArm.value) return
+  roundsError.value = ''
   try {
     searchRounds.value = await api.searchRounds(props.id, searchTaskId.value, searchArm.value)
   } catch (error) {
-    // A (task, arm) pair the run never reached is a normal miss, not a page failure: the
-    // picker offers only pairs the summary lists, but an arm can drop a task mid-run.
+    // Never the global `failure`: one arm dropping a task is a result, and letting it blank
+    // the page makes a complete report look broken.
     searchRounds.value = null
-    failure.value = (error as Error).message
+    roundsError.value = (error as Error).message
   }
 }
 
-onMounted(async () => {
-  await load()
+/**
+ * Reload whenever the route id changes.
+ *
+ * Without this the page only fetched on mount, so clicking another row in the record table
+ * changed the URL but not the numbers — which is worse than showing nothing, because the
+ * reader carries experiment A's conclusion away under experiment B's name.
+ */
+watch(
+  () => props.id,
+  async () => {
+    // A tab kept across experiments is wrong: tab 4 of the previous run is not tab 4 of this
+    // one, and the reader lands on an events list instead of the headline number.  ?view=
+    // still wins for a reload of the same URL because `view` is only cleared here.
+    view.value = ''
+    reset()
+    await load()
+    attachStream()
+  },
+)
+
+const attachStream = () => {
+  dispose?.()
+  dispose = null
   if (experiment.value && ['queued', 'running'].includes(experiment.value.status)) {
-    // Follow a live run on the same store-backed stream as the bench; reloading once on
+    // Follow a live run on the same store-backed stream as the bench; reload once on
     // completion keeps the detail page from being a stale snapshot.
     dispose = streamEvents(
       props.id,
@@ -93,9 +154,61 @@ onMounted(async () => {
       },
     )
   }
+}
+
+onMounted(async () => {
+  await load()
+  attachStream()
 })
 
 onBeforeUnmount(() => dispose?.())
+
+// ---- tabs (per channel, remembered in ?view=) ----------------------------------------
+
+const tabs = computed<{ key: string; label: string }[]>(() => {
+  if (fidelity.value) {
+    return [
+      { key: 'ladder', label: '1 保真度' },
+      { key: 'cost', label: '2 成本-准确率' },
+      { key: 'tasks', label: '3 逐任务' },
+      { key: 'events', label: '4 事件' },
+    ]
+  }
+  if (searchReport.value) {
+    return [
+      { key: 'arms', label: '1 四臂对比' },
+      { key: 'rounds', label: '2 逐轮明细' },
+      { key: 'credit', label: '3 组件信用' },
+      { key: 'events', label: '4 事件' },
+    ]
+  }
+  if (instrument.value) {
+    return [
+      { key: 'verdict', label: '1 判定' },
+      { key: 'events', label: '2 事件' },
+    ]
+  }
+  return []
+})
+
+const isView = (key: string) => view.value === key
+
+watch(
+  tabs,
+  (list) => {
+    if (!list.length) return
+    if (!list.some((item) => item.key === view.value)) view.value = list[0].key
+  },
+  { immediate: true },
+)
+
+watch(view, (next) => {
+  if (!next) return
+  if (route.query.view !== next) router.replace({ query: { ...route.query, view: next } })
+  // Charts in a hidden panel keep their last measured size; without a resize they come back
+  // at the wrong aspect and only fix themselves on the next window event.
+  nextTick(() => resizeAll())
+})
 
 const rungColour = (rung: RungReport) => {
   if (rung.is_reference) return palette.ref
@@ -115,32 +228,29 @@ const rhoOption = computed<EChartsCoreOption | null>(() => {
   const rungs = fidelity.value?.rungs
   if (!rungs?.length) return null
   return {
-    ...theme,
-    grid: { ...theme.grid, top: 44 },
-    tooltip: { ...theme.tooltip, trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { ...theme.legend, top: 0, right: 0 },
+    /* light: structure unchanged, only colour/grid moved to tokens */
+    grid: { top: 44 },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    legend: { top: 0, right: 0 },
     xAxis: {
       type: 'category',
       data: rungs.map(shortName),
-      axisLabel: { color: '#57606a', fontSize: 10.5, interval: 0, rotate: rungs.length > 4 ? 16 : 0 },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
+      // Rotation is a last resort; a slightly clipped label with the full value in the
+      // tooltip reads better than 16° tilted text on every chart.
+      axisLabel: { width: 96, overflow: 'truncate', interval: 0, rotate: rungs.length > 4 ? 16 : 0 },
     },
     yAxis: {
       type: 'value',
       min: -1,
       max: 1,
       name: 'Spearman rho',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
     },
     series: [
       {
         name: 'rho(utility)',
         type: 'bar',
-        barMaxWidth: 44,
+        barMaxWidth: 28,
+        barCategoryGap: '35%',
         data: rungs.map((rung) => ({
           value: rung.spearman,
           itemStyle: { color: rungColour(rung), borderRadius: [3, 3, 0, 0] },
@@ -148,23 +258,40 @@ const rhoOption = computed<EChartsCoreOption | null>(() => {
         markLine: {
           silent: true,
           symbol: 'none',
-          lineStyle: { color: '#8c959f', type: 'dashed', width: 1 },
-          data: [{ yAxis: 0.8, label: { formatter: 'F 闸门 rho>=0.8', color: '#8c959f', fontSize: 10 } }],
+          z: 1,
+          lineStyle: { color: C.markline, width: 1, type: [4, 3] },
+          data: [
+            {
+              yAxis: 0.8,
+              label: {
+                formatter: 'F 闸门 rho≥0.8',
+                // Start, not end: the line ends on the F5 bar, and at z:1 the label would
+                // be drawn behind it. At the start it sits over empty canvas above F0.
+                position: 'insideStartTop',
+                distance: 4,
+                color: C.text2,
+                fontSize: 11,
+                backgroundColor: 'rgba(255,255,255,.92)',
+                padding: [2, 4],
+              },
+            },
+          ],
         },
       },
       {
         name: 'flip rate',
         type: 'line',
         data: rungs.map((rung) => rung.flip_rate),
-        symbolSize: 6,
-        lineStyle: { color: palette.bad, width: 1.6 },
-        itemStyle: { color: palette.bad },
+        symbol: 'circle',
+        symbolSize: 5,
+        lineStyle: { color: C.danger, width: 2 },
+        itemStyle: { color: C.danger },
       },
     ],
   }
 })
 
-const { host: rhoHost } = useECharts(rhoOption, 300)
+const { host: rhoHost, resize: resizeRho } = useECharts(rhoOption, 300)
 
 // ---- 2. pairwise flip matrix ---------------------------------------------------------
 
@@ -175,57 +302,68 @@ const matrixOption = computed<EChartsCoreOption | null>(() => {
   const cells: [number, number, number | null][] = []
   matrix.matrix.forEach((row, index) => row.forEach((value, column) => cells.push([column, index, value])))
   return {
-    ...theme,
-    grid: { left: 62, right: 26, top: 12, bottom: 66 },
+    // bottom reserves the category labels *and* the horizontal legend below them.
+    grid: { top: 12, bottom: 76 },
     tooltip: {
-      ...theme.tooltip,
       formatter: (params: any) => {
-        const [x, y, value] = params.data
-        return `${labels[y]} → ${labels[x]}<br/>翻转率 <b>${value === null ? 'n/a' : (value as number).toFixed(3)}</b>`
+        const [x, y, value] = (params.data as { value: [number, number, number | null] }).value
+        return `${labels[y]} → ${labels[x]}<br/>翻转率 <b>${
+          value === null ? 'n/a' : flip3(value as number)
+        }</b>`
       },
     },
-    xAxis: {
-      type: 'category',
-      data: labels,
-      axisLabel: { color: '#57606a', fontSize: 10.5 },
-      axisLine: theme.axisLine,
-    },
-    yAxis: {
-      type: 'category',
-      data: labels,
-      axisLabel: { color: '#57606a', fontSize: 10.5 },
-      axisLine: theme.axisLine,
-    },
+    xAxis: { type: 'category', data: labels },
+    yAxis: { type: 'category', data: labels },
     visualMap: {
       min: 0,
       max: 1,
       calculable: false,
       orient: 'horizontal',
       left: 'center',
-      bottom: 6,
-      itemWidth: 11,
-      itemHeight: 80,
-      textStyle: { color: '#8c959f', fontSize: 10 },
-      inRange: { color: ['#e6f4ea', '#1a7f37', '#9a6700', '#cf222e'] },
+      bottom: 10,
+      // Horizontal: the step's length runs along x, so `itemWidth` is the size that matters.
+      // The vertical orientation's `itemHeight: 80` drew five full-height bars over the grid.
+      itemWidth: 22,
+      itemHeight: 11,
+      // Five monotone steps, darker = worse. The cell text is what carries the number:
+      // the 1→2 step differs by 1.13:1, so colour alone cannot be the encoding.
+      pieces: [
+        { lt: 0.1, color: C.heat[0] },
+        { gte: 0.1, lt: 0.3, color: C.heat[1] },
+        { gte: 0.3, lt: 0.55, color: C.heat[2] },
+        { gte: 0.55, lt: 0.8, color: C.heat[3] },
+        { gte: 0.8, color: C.heat[4] },
+      ],
+      textStyle: { color: C.text2, fontSize: 11 },
     },
     series: [
       {
         type: 'heatmap',
-        data: cells,
+        data: cells.map(([x, y, value]) => ({
+          value: [x, y, value],
+          label: {
+            // White exactly where the swatch is dark: the cell text is the primary encoding
+            // here, so it cannot be left at the one colour that fails against --heat-4.
+            color: heatTextColor(value),
+            backgroundColor: 'transparent',
+          },
+        })),
         label: {
           show: true,
-          fontSize: 10,
-          fontFamily: 'ui-monospace, monospace',
-          color: '#1f2328',
-          formatter: (params: any) => (params.data[2] === null ? '–' : (params.data[2] as number).toFixed(2)),
+          fontSize: 11,
+          fontFamily: 'monospace',
+          formatter: (params: any) => {
+            const value = (params.data as { value: [number, number, number | null] }).value[2]
+            return value === null ? '–' : flip3(value as number)
+          },
         },
-        itemStyle: { borderColor: '#ffffff', borderWidth: 2 },
+        itemStyle: { borderColor: C.surfaceCard, borderWidth: 2 },
       },
     ],
   }
 })
 
-const { host: matrixHost } = useECharts(matrixOption, 320)
+const { host: matrixHost, resize: resizeMatrix } = useECharts(matrixOption, 340)
 
 // ---- 3. cost vs accuracy -------------------------------------------------------------
 
@@ -233,61 +371,62 @@ const costOption = computed<EChartsCoreOption | null>(() => {
   const rungs = fidelity.value?.rungs
   if (!rungs?.length) return null
   return {
-    ...theme,
     tooltip: {
-      ...theme.tooltip,
       formatter: (params: any) => {
         const rung = rungs[params.dataIndex]
-        return `${rung.level_id} · ${rung.operator}<br/>成本 ${rung.estimated_cost}× · 准确率 ${rung.accuracy}<br/>rho=${rung.spearman} · flip=${rung.flip_rate}`
+        return `${rung.level_id} · ${rung.operator}<br/>成本 ${cost(
+          rung.estimated_cost,
+        )} · 准确率 ${pct(rung.accuracy)}<br/>rho=${ratio2(rung.spearman)} · flip=${flip3(
+          rung.flip_rate,
+        )}`
       },
     },
+    // Axis names are drawn outside the plot box and `containLabel` reserves room for tick
+    // labels only, so a name with no explicit grid room lands on top of the ticks (or off
+    // canvas).  Reserve it here in name units, not in label-width units.
+    grid: { bottom: 34, left: 44 },
     xAxis: {
       type: 'value',
       name: '估计成本（×）',
-      // ``nameLocation: 'middle'`` + ``nameGap`` keeps the axis name inside the canvas:
-      // as an end-of-axis label it collided with the last tick label and got clipped.
       nameLocation: 'middle',
-      nameGap: 26,
+      nameGap: 30,
       min: 0,
       max: 1.05,
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
+      // max=1.05 exists only so the F5 dot at 1.00 is not clipped by the plot edge, but
+      // ECharts prints the max label on top of the last interval tick, so the corner read
+      // `1` then `1.05`. Dropping the max label keeps the padding without the second number.
+      interval: 0.2,
+      axisLabel: { showMaxLabel: false },
     },
     yAxis: {
       type: 'value',
       name: 'label 准确率',
       nameLocation: 'middle',
-      nameGap: 38,
+      nameGap: 46,
       min: 0,
       max: 1,
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
     },
     series: [
       {
         type: 'scatter',
-        symbolSize: 15,
+        symbolSize: 9,
         data: rungs.map((rung) => ({
           value: [rung.estimated_cost, rung.accuracy],
-          itemStyle: { color: rungColour(rung), borderColor: '#ffffff', borderWidth: 1 },
+          itemStyle: { color: rungColour(rung), borderColor: C.surfaceCard, borderWidth: 1.5 },
         })),
         label: {
           show: true,
           position: 'top',
           formatter: (params: any) => rungs[params.dataIndex].level_id,
-          color: '#57606a',
-          fontSize: 10.5,
+          color: C.text2,
+          fontSize: 11,
         },
       },
     ],
   }
 })
 
-const { host: costHost } = useECharts(costOption, 300)
+const { host: costHost, resize: resizeCost } = useECharts(costOption, 300)
 
 // ---- 4. per-task utility ------------------------------------------------------------
 
@@ -301,23 +440,10 @@ const perTaskOption = computed<EChartsCoreOption | null>(() => {
   )
   if (!byLevel.some((bucket) => bucket.length)) return null
   return {
-    ...theme,
-    tooltip: { ...theme.tooltip, trigger: 'axis' },
-    xAxis: {
-      type: 'category',
-      data: levels,
-      axisLabel: { color: '#57606a' },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
-    },
-    yAxis: {
-      type: 'value',
-      name: 'utility（×100）',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    tooltip: { trigger: 'axis' },
+    grid: { left: 52 },
+    xAxis: { type: 'category', data: levels },
+    yAxis: { type: 'value', name: 'utility（×100）', nameLocation: 'middle', nameGap: 34 },
     series: [
       {
         type: 'boxplot',
@@ -334,13 +460,14 @@ const perTaskOption = computed<EChartsCoreOption | null>(() => {
           }
           return [sorted[0], quantile(0.25), quantile(0.5), quantile(0.75), sorted[sorted.length - 1]]
         }),
-        itemStyle: { color: 'rgba(9, 105, 218, 0.12)', borderColor: palette.accent },
+        itemStyle: { color: C.boxFill, borderColor: C.series[0], borderWidth: 1.2 },
+        boxWidth: [8, 26],
       },
     ],
   }
 })
 
-const { host: perTaskHost } = useECharts(perTaskOption, 280)
+const { host: perTaskHost, resize: resizePerTask } = useECharts(perTaskOption, 300)
 
 // ---- 5. event types ------------------------------------------------------------------
 
@@ -350,36 +477,29 @@ const timelineOption = computed<EChartsCoreOption | null>(() => {
   events.value.forEach((event) => countByType.set(event.type, (countByType.get(event.type) ?? 0) + 1))
   const types = [...countByType.keys()]
   return {
-    ...theme,
-    grid: { left: 168, right: 34, top: 16, bottom: 30, containLabel: false },
-    tooltip: { ...theme.tooltip, trigger: 'axis', axisPointer: { type: 'shadow' } },
-    xAxis: {
-      type: 'value',
-      name: '事件数',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    grid: { top: 16, bottom: 34 },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    xAxis: { type: 'value', name: '事件数', nameLocation: 'middle', nameGap: 30 },
     yAxis: {
       type: 'category',
       data: types,
-      axisLabel: { color: '#57606a', fontSize: 10.5 },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
+      inverse: true,
+      // Event type names are long technical identifiers; pixel truncation keeps the plot
+      // area aligned with the other charts instead of indenting it by a hand-picked left.
+      axisLabel: { width: 132, overflow: 'truncate' },
     },
     series: [
       {
         type: 'bar',
-        barMaxWidth: 15,
+        barMaxWidth: 20,
         data: types.map((type) => ({
           value: countByType.get(type),
           itemStyle: {
             color: type.includes('failed')
-              ? palette.bad
+              ? C.danger
               : type.includes('completed')
-                ? palette.good
-                : palette.accent,
+                ? C.success
+                : C.series[0],
             borderRadius: [0, 3, 3, 0],
           },
         })),
@@ -388,7 +508,7 @@ const timelineOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: timelineHost } = useECharts(timelineOption, 260)
+const { host: timelineHost, resize: resizeTimeline } = useECharts(timelineOption, 340)
 
 // ---- 6. search: arm comparison, learning curve, posteriors, credits -------------------
 
@@ -424,60 +544,53 @@ const armOption = computed<EChartsCoreOption | null>(() => {
   const rows = armRows.value
   if (!rows?.length) return null
   // Sorted by the metric the table is about: whoever reaches a verified correct answer
-  // cheapest is leftmost. Bars are the cost; the label carries hit rate, because an arm
-  // that never found a correct candidate has no cost to compare and must not look cheap.
+  // cheapest is topmost. Bars are the cost; the label carries the miss, because an arm that
+  // never found a correct candidate has no cost to compare and must not look cheap.
   return {
-    ...theme,
-    grid: { ...theme.grid, left: 92, right: 46, top: 18, bottom: 34, containLabel: false },
+    // right:56 is the one legitimate use of a hand-set margin: it reserves the space the
+    // bar-end label sits in. It is not compensating for long category names (those truncate).
+    grid: { top: 18, right: 56, bottom: 34 },
     tooltip: {
-      ...theme.tooltip,
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: (params: any) => {
         const row = rows[params[0].dataIndex]
         return [
           `<b>${row.arm}</b>`,
-          `命中 ${Math.round(row.hit_rate * 100)}% (n=${row.n})`,
-          `首次命中成本均值 ${row.mean_cost_to_first_correct ?? '—'}`,
-          `总花费 ${row.total_cost}`,
-          `轮数 ${row.mean_rounds}`,
+          `命中 ${pct(row.hit_rate)} (n=${int(row.n)})`,
+          `首次命中成本均值 ${cost(row.mean_cost_to_first_correct)}`,
+          `总花费 ${cost(row.total_cost)}`,
+          `轮数 ${int(row.mean_rounds)}`,
         ].join('<br/>')
       },
     },
-    xAxis: {
-      type: 'value',
-      name: 'cost to first correct',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    xAxis: { type: 'value', name: 'cost to first correct', nameLocation: 'middle', nameGap: 30 },
     yAxis: {
       type: 'category',
       data: rows.map((row) => row.arm),
       // Rows arrive cheapest-first, and a category axis draws index 0 at the bottom — without
       // this the table's best arm sits in the least-read position.
       inverse: true,
-      axisLabel: { color: '#57606a', fontSize: 10.5 },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
+      // Semantic colour is the encoding here (good/bad/miss), so the label must carry the
+      // reading too; colour alone would be the single-encoding bug the spec forbids.
+      axisLabel: { width: 132, overflow: 'truncate' },
     },
     series: [
       {
         type: 'bar',
-        barMaxWidth: 26,
+        barMaxWidth: 20,
         data: rows.map((row) => ({
           value: row.mean_cost_to_first_correct ?? 0,
           itemStyle: {
-            color: row.arm === 'anchored_sct' ? palette.accent : row.hit_rate < 1 ? palette.bad : palette.good,
+            color: row.arm === 'anchored_sct' ? C.series[0] : row.hit_rate < 1 ? C.danger : C.success,
             borderRadius: [0, 3, 3, 0],
           },
           label: {
             show: true,
             position: 'right',
-            color: '#57606a',
-            fontSize: 10,
-            formatter: row.mean_cost_to_first_correct == null ? '未命中' : '',
+            color: C.text2,
+            fontSize: 11,
+            formatter: row.mean_cost_to_first_correct == null ? '未命中' : cost(row.mean_cost_to_first_correct),
           },
         })),
       },
@@ -487,53 +600,42 @@ const armOption = computed<EChartsCoreOption | null>(() => {
 
 // Fixed height rather than one derived from the arm count: the height is read once at setup,
 // when the report has not loaded yet, so a computed height would always be the empty-case one.
-const { host: armHost } = useECharts(armOption, 190)
+const { host: armHost, resize: resizeArm } = useECharts(armOption, 240)
 
 const curveOption = computed<EChartsCoreOption | null>(() => {
   const curve = searchRounds.value?.learning_curve
   if (!curve?.length) return null
   const firstFound = curve.find((point) => point.found)
   return {
-    ...theme,
-    grid: { ...theme.grid, top: 40 },
+    grid: { top: 58, bottom: 40, left: 58 },
     tooltip: {
-      ...theme.tooltip,
       trigger: 'axis',
       formatter: (params: any) => {
         const point = curve[params[0].dataIndex]
         return [
-          `轮 ${point.round} · 已花 ${point.spent}`,
-          `最高后验均值 ${point.best_mean ?? '—'}`,
+          `轮 ${int(point.round)} · 已花 ${cost(point.spent)}`,
+          `最高后验均值 ${post4(point.best_mean)}`,
           `是否已找到正确 ${point.found ? '是' : '否'}`,
           point.correct == null ? '' : `本轮判定 ${point.correct ? '正确' : '错误'}`,
-        ].join('<br/>')
+        ]
+          .filter(Boolean)
+          .join('<br/>')
       },
     },
-    legend: { ...theme.legend, top: 0, right: 0 },
-    xAxis: {
-      type: 'value',
-      name: '累计花费',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
-    yAxis: {
-      type: 'value',
-      name: '后验均值 / 已找到',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      min: 0,
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    legend: { top: 0, right: 0 },
+    xAxis: { type: 'value', name: '累计花费', nameLocation: 'middle', nameGap: 30 },
+    yAxis: { type: 'value', name: '后验均值 / 已找到', nameLocation: 'middle', nameGap: 44, min: 0 },
     series: [
       {
         name: '策略相信的最高后验',
         type: 'line',
-        smooth: true,
-        symbol: 'none',
-        lineStyle: { color: palette.accent, width: 2 },
+        // No smoothing: the reader is looking for the round where the belief jumps, and a
+        // curved line invents intermediate values that were never measured.
+        smooth: false,
+        symbol: 'circle',
+        symbolSize: 5,
+        showSymbol: curve.length <= 20,
+        lineStyle: { color: C.series[0], width: 2 },
         data: curve.map((point) => [point.spent, point.best_mean]),
       },
       {
@@ -541,14 +643,14 @@ const curveOption = computed<EChartsCoreOption | null>(() => {
         type: 'line',
         step: 'end',
         symbol: 'none',
-        lineStyle: { color: palette.good, width: 1.6, type: 'dashed' },
+        lineStyle: { color: C.success, width: 1.5, type: 'dashed' },
         data: curve.map((point) => [point.spent, point.found ? 1 : 0]),
         markPoint: firstFound
           ? {
-              symbol: 'pin',
-              symbolSize: 34,
-              itemStyle: { color: palette.good },
-              label: { color: '#ffffff', fontSize: 9, formatter: '首次命中' },
+              symbol: 'circle',
+              symbolSize: 9,
+              itemStyle: { color: C.success, borderColor: C.surfaceCard, borderWidth: 1.5 },
+              label: { color: C.success, fontSize: 11, position: 'top', formatter: '首次命中' },
               data: [{ coord: [firstFound.spent, 1] }],
             }
           : undefined,
@@ -557,7 +659,7 @@ const curveOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: curveHost } = useECharts(curveOption, 280)
+const { host: curveHost, resize: resizeCurve } = useECharts(curveOption, 300)
 
 const currentResult = computed(() =>
   (searchReport.value?.results ?? []).find(
@@ -565,42 +667,40 @@ const currentResult = computed(() =>
   ),
 )
 
+const POSTERIOR_TOP = 14
+const CREDIT_TOP = 12
+
 const posteriorOption = computed<EChartsCoreOption | null>(() => {
   const rows = currentResult.value?.posteriors ?? []
   if (!rows.length) return null
-  const ranked = [...rows].sort((a, b) => b.mean - a.mean).slice(0, 14).reverse()
+  const ranked = [...rows]
+    .sort((a, b) => b.mean - a.mean)
+    .slice(0, POSTERIOR_TOP)
+    .reverse()
   const selected = searchRounds.value?.selected_candidate_id
   return {
-    ...theme,
-    grid: { ...theme.grid, left: 132, right: 34, top: 16, bottom: 28, containLabel: false },
+    grid: { top: 16 },
     tooltip: {
-      ...theme.tooltip,
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: (params: any) => {
         const row = ranked[params[0].dataIndex]
         return [
           `<b>${row.candidate_id}</b>`,
-          `后验均值 ${row.mean.toFixed(4)} ± ${row.std.toFixed(4)}`,
-          `直接观测 ${row.direct_observation} · 转移 ${row.transferred_component_count}`,
-          `区间 [${row.lower_bound.toFixed(3)}, ${row.upper_bound.toFixed(3)}]`,
+          `后验均值 ${post4(row.mean)} ± ${post4(row.std)}`,
+          `直接观测 ${int(row.direct_observation)} · 转移 ${int(row.transferred_component_count)}`,
+          `区间 [${ratio2(row.lower_bound)}, ${ratio2(row.upper_bound)}]`,
         ].join('<br/>')
       },
     },
-    xAxis: {
-      type: 'value',
-      name: '后验均值',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    xAxis: { type: 'value', name: '后验均值', nameLocation: 'middle', nameGap: 30 },
     yAxis: {
       type: 'category',
-      data: ranked.map((row) => row.candidate_id.slice(-10)),
-      axisLabel: { color: '#57606a', fontSize: 10, fontFamily: 'monospace' },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
+      // Full id: a truncated id builds two different candidates with the same label. The
+      // tooltip carries it too, but the axis is what the reader scans.
+      data: ranked.map((row) => row.candidate_id),
+      axisLabel: { width: 124, overflow: 'truncate', fontFamily: 'monospace', fontSize: 10 },
+      inverse: false,
     },
     series: [
       {
@@ -609,7 +709,7 @@ const posteriorOption = computed<EChartsCoreOption | null>(() => {
         data: ranked.map((row) => ({
           value: row.mean,
           itemStyle: {
-            color: row.candidate_id === selected ? palette.good : palette.accent,
+            color: row.candidate_id === selected ? C.success : C.series[0],
             borderRadius: [0, 3, 3, 0],
           },
         })),
@@ -618,52 +718,42 @@ const posteriorOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: posteriorHost } = useECharts(posteriorOption, 240)
+const { host: posteriorHost, resize: resizePosterior } = useECharts(posteriorOption, 340)
 
 const creditOption = computed<EChartsCoreOption | null>(() => {
-  const result = searchReport.value?.results?.find(
-    (item) => item.task_id === searchTaskId.value && item.arm === searchArm.value,
-  )
-  const rows = result?.component_credits
+  const rows = currentResult.value?.component_credits
   if (!rows?.length) return null
   // Only the components that actually carry credit: the shared root of every candidate earns
   // a large document frequency and a large credit, and plotting the whole list would let one
   // uninformative row set the axis for all the rows that discriminate.
-  const ranked = [...rows].sort((a, b) => b.credit - a.credit).slice(0, 12).reverse()
+  const ranked = [...rows]
+    .sort((a, b) => b.credit - a.credit)
+    .slice(0, CREDIT_TOP)
+    .reverse()
   return {
-    ...theme,
-    grid: { ...theme.grid, left: 320, right: 44, top: 16, bottom: 28, containLabel: false },
+    grid: { top: 16 },
     tooltip: {
-      ...theme.tooltip,
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: (params: any) => {
         const row = ranked[params[0].dataIndex]
         return [
           `<b>${row.component}</b>`,
-          `信用 ${row.credit.toFixed(4)}`,
-          `出现在 ${row.document_frequency} 个候选里`,
+          `信用 ${post4(row.credit)}`,
+          `出现在 ${int(row.document_frequency)} 个候选里`,
           row.is_prefix ? '属于共享前缀' : '',
-        ].join('<br/>')
+        ]
+          .filter(Boolean)
+          .join('<br/>')
       },
     },
-    xAxis: {
-      type: 'value',
-      name: '信用',
-      nameTextStyle: { color: '#8c959f', fontSize: 10 },
-      axisLabel: { color: '#57606a' },
-      splitLine: theme.splitLine,
-      axisLine: theme.axisLine,
-    },
+    xAxis: { type: 'value', name: '信用', nameLocation: 'middle', nameGap: 30 },
     yAxis: {
       type: 'category',
-      data: ranked.map((row) => row.component.replace('Agent:', '')),
-      // 10px with 12 rows needs vertical room; at 240px tall the labels overlapped into an
-      // illegible block, which defeats the point of a chart whose whole message is which row
-      // is long.  The host height below is raised to match.
-      axisLabel: { color: '#57606a', fontSize: 10, interval: 0 },
-      axisLine: theme.axisLine,
-      axisTick: { show: false },
+      data: ranked.map((row) => creditLabel(row.component)),
+      // Component names are ASCII identifiers up to ~40 chars: truncate in pixels and keep
+      // the full value in the tooltip, rather than indenting the plot to fit the longest one.
+      axisLabel: { width: 132, overflow: 'truncate', fontFamily: 'monospace', interval: 0, fontSize: 10 },
     },
     series: [
       {
@@ -671,25 +761,52 @@ const creditOption = computed<EChartsCoreOption | null>(() => {
         barMaxWidth: 16,
         data: ranked.map((row) => ({
           value: row.credit,
-          itemStyle: {
-            color: row.is_prefix ? palette.dim : palette.ref,
-            borderRadius: [0, 3, 3, 0],
-          },
+          itemStyle: { color: row.is_prefix ? C.seriesMuted : C.ref, borderRadius: [0, 3, 3, 0] },
         })),
       },
     ],
   }
 })
 
-const { host: creditHost } = useECharts(creditOption, 340)
+/**
+ * `SignalProcessingAgent:envelope_spectrum_analysis{n_bands=8}` -> `n_bands=8 envelope_spectrum_analysis`.
+ *
+ * The parameter leads because it is the only token that separates the four envelope rows;
+ * with the skill first they truncated to the same string and four distinct bars shared one
+ * label. The full component key stays in the tooltip.
+ */
+function creditLabel(component: string) {
+  const colon = component.indexOf(':')
+  const brace = component.indexOf('{')
+  // `Agent:skill{params}` -> the skill is the part after the colon; dropping the agent is
+  // deliberate, it is identical for every candidate and so distinguishes nothing.
+  const skill = brace < 0 ? component.slice(colon + 1) : component.slice(colon + 1, brace)
+  if (brace < 0) return skill
+  const params = component.slice(brace + 1, component.lastIndexOf('}'))
+  return `${params} ${skill}`
+}
+
+const { host: creditHost, resize: resizeCredit } = useECharts(creditOption, 340)
+
+const resizeAll = () => {
+  resizeRho()
+  resizeMatrix()
+  resizeCost()
+  resizePerTask()
+  resizeTimeline()
+  resizeArm()
+  resizeCurve()
+  resizePosterior()
+  resizeCredit()
+}
 
 // ---- tables -------------------------------------------------------------------------
 
 const taskRows = computed(() => {
   const outcomes = fidelity.value?.task_outcomes ?? {}
-  return Object.entries(outcomes)
-    .map(([taskId, levelMap]) => ({ task_id: taskId, level: levelMap }))
-    .slice(0, 60)
+  // No slice: 74 tasks were being cut to 60 inside a computed, so the page could not even
+  // show that 14 were missing. The table scrolls instead.
+  return Object.entries(outcomes).map(([taskId, levelMap]) => ({ task_id: taskId, level: levelMap }))
 })
 
 const levels = computed(() => fidelity.value?.level_id_order ?? [])
@@ -711,458 +828,574 @@ const headline = computed(() => {
 
 const badgeClass = (value?: string | null) =>
   value === 'pass' ? 'pass' : value === 'fail' ? 'fail' : value === 'blocked' ? 'blocked' : 'undetermined'
+
+const statusClass = computed(() => {
+  const status = experiment.value?.status
+  if (status === 'completed') return 'pass'
+  if (status === 'failed') return 'fail'
+  if (status === 'queued') return 'blocked'
+  return 'running'
+})
+
+const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as number | undefined)
 </script>
 
 <template>
   <div>
-    <div class="page-head">
-      <div>
-        <h1>{{ experiment?.name || '实验' }}</h1>
-        <div class="hint">
-          <span class="mono">{{ id }}</span>
-          ·
-          <span
-            class="badge"
-            :class="
-              experiment?.status === 'completed' ? 'pass' : experiment?.status === 'failed' ? 'fail' : 'running'
-            "
-            >{{ experiment?.status }}</span
-          >
-          · {{ experiment?.kind }} 通道
-          <span v-if="experiment?.summary?.wall_seconds"> · {{ experiment.summary.wall_seconds }}s</span>
-        </div>
+    <!-- sticky detail bar: crumb + name + status + refresh. The page heading below is not
+         sticky — the body is a long audit and a sticky heading would eat a row of it. -->
+    <div class="detail-bar">
+      <nav class="crumb" aria-label="位置">
+        <RouterLink to="/experiments">实验台</RouterLink>
+        <span aria-hidden="true">/</span>
+        <span>{{ experiment?.kind ?? '—' }}</span>
+      </nav>
+      <div class="detail-bar__main">
+        <span class="detail-bar__title">{{ experiment?.name || '实验' }}</span>
+        <span class="badge" :class="statusClass">{{ experiment?.status ?? '—' }}</span>
       </div>
-      <button :disabled="loading" @click="load">刷新</button>
-    </div>
-
-    <div v-if="failure" class="error-box">{{ failure }}</div>
-    <div v-if="experiment?.error" class="error-box">{{ experiment.error }}</div>
-
-    <div v-if="fidelity" class="card">
-      <div class="metric-row">
-        <div class="metric">
-          <span class="label">任务 × 档位</span>
-          <span class="value">{{ experiment?.summary?.tasks ?? '—' }} × {{ levels.length }}</span>
-          <span class="foot">{{ observations.length }} 次真实执行</span>
-        </div>
-        <div class="metric">
-          <span class="label">参考档</span>
-          <span class="value small">{{ headline.reference?.level_id ?? '—' }}</span>
-          <span class="foot">{{ headline.reference?.operator }} · 成本 {{ headline.reference?.estimated_cost }}×</span>
-        </div>
-        <div class="metric">
-          <span class="label">参考档准确率</span>
-          <span class="value">{{ headline.reference?.accuracy ?? '—' }}</span>
-          <span class="foot">rho 恒为 1（与自身相关）</span>
-        </div>
-        <div v-if="headline.free" class="metric">
-          <span class="label">免费午餐档</span>
-          <span class="value small">{{ headline.free.level_id }}</span>
-          <span class="foot">
-            rho={{ headline.free.spearman }} · flip={{ headline.free.flip_rate }} · 成本
-            {{ headline.free.estimated_cost }}×
-          </span>
-        </div>
-        <div class="metric">
-          <span class="label">最低成本档</span>
-          <span class="value small">{{ headline.cheapest?.level_id ?? '—' }}</span>
-          <span class="foot">
-            成本 {{ headline.cheapest?.estimated_cost }}× · 准确率 {{ headline.cheapest?.accuracy }}
-          </span>
-        </div>
+      <div class="page-actions">
+        <button type="button" :class="{ 'is-loading': loading }" :disabled="loading" @click="load()">
+          {{ loading ? '请求中…' : '刷新' }}
+        </button>
       </div>
     </div>
 
-    <div v-if="instrument" class="card">
-      <div class="metric-row">
-        <div class="metric">
-          <span class="label">覆盖率 coverage</span>
-          <span class="value">{{ instrument.instrument?.coverage ?? '—' }}</span>
-          <span class="foot">非 blocked 的占比——尺子是否还有读数</span>
-        </div>
-        <div class="metric">
-          <span class="label">准确率</span>
-          <span class="value">{{ instrument.instrument?.accuracy ?? '—' }}</span>
-          <span class="foot">label 通道</span>
-        </div>
-        <div class="metric">
-          <span class="label">任务数</span>
-          <span class="value">{{ instrument.task_count ?? '—' }}</span>
-          <span class="foot">档位 {{ instrument.level_id ?? '—' }}</span>
-        </div>
+    <div v-if="failure" class="alert alert--danger" role="alert">
+      <div class="alert__title">这一段没取到</div>
+      <div class="alert__body">{{ failure }}</div>
+      <div class="alert__actions">
+        <button type="button" @click="load()">重试</button>
       </div>
     </div>
-
-    <div v-if="fidelity" class="tabs">
-      <button :class="{ active: tab === 0 }" @click="tab = 0">1 · 阶梯与翻转</button>
-      <button :class="{ active: tab === 1 }" @click="tab = 1">2 · 成本与分布</button>
-      <button :class="{ active: tab === 2 }" @click="tab = 2">3 · 逐任务审计</button>
-      <button :class="{ active: tab === 3 }" @click="tab = 3">4 · 事件时间线</button>
+    <div v-if="experiment?.error" class="alert alert--danger" role="alert">
+      <div class="alert__title">后端记录了失败原因</div>
+      <div class="alert__body">{{ experiment.error }}</div>
     </div>
 
-    <!-- tab 1: ladder + flip matrix -->
-    <template v-if="fidelity && tab === 0">
-      <div class="panel-grid two">
-        <div class="card">
-          <div class="card-head">
-            <h2>rho 与翻转率</h2>
-            <span class="caption">柱=rho(utility)，折线=逐任务 label 翻转率</span>
+    <!-- first paint: skeleton, not a blank page (ux-spec §C1) -->
+    <div v-if="loading && !experiment" class="card">
+      <div class="sk sk--kpi"></div>
+      <div class="sk sk--chart-2" style="margin-top: 16px"></div>
+    </div>
+
+    <div v-if="experiment" class="page">
+      <header class="page-head">
+        <div class="page-head-main">
+          <div>
+            <h1 class="detail-title">{{ experiment.name }}</h1>
+            <p class="hint">
+              <span class="cell-id">{{ id }}</span>
+              · {{ experiment.kind }} 通道 · 创建
+              <span :title="isoTitle(experiment.created_at)">{{ absTime(experiment.created_at) }}</span>
+              <template v-if="wallSeconds"> · 墙钟 {{ dur(wallSeconds) }}</template>
+            </p>
           </div>
-          <div ref="rhoHost" class="chart"></div>
+        </div>
+        <details class="page-note">
+          <summary>这次实验测了什么</summary>
           <div class="note">
-            F 闸门要求 <em>rho≥0.8 且 CR≤0.25</em>。rho 为负意味着降低保真后排序<em>反转</em>，
-            也就是“更便宜反而看起来更好”。
+            F 通道逐档重跑同一批任务，用 label 判定衡量“降保真是否改变结论”；S/A 通道在同一候选空间上比较四种
+            预算分配策略，指标是“首次拿到可验证正确结论之前花掉多少预算”。两者都是真实执行，无 mock。
+          </div>
+        </details>
+      </header>
+
+      <!-- KPI 常驻在标签页之上 -->
+      <div v-if="fidelity" class="card">
+        <div class="metric-row">
+          <div class="metric">
+            <span class="label">任务 × 档位</span>
+            <span class="value">{{ int(experiment?.summary?.tasks) }} × {{ int(levels.length) }}</span>
+            <span class="foot">{{ count(observations.length) }} 次真实执行</span>
+          </div>
+          <div class="metric">
+            <span class="label">参考档</span>
+            <span class="value small">{{ headline.reference?.level_id ?? '—' }}</span>
+            <span class="foot">
+              {{ headline.reference?.operator ?? '—' }} · 成本 {{ cost(headline.reference?.estimated_cost) }}
+            </span>
+          </div>
+          <div class="metric">
+            <span class="label">参考档准确率</span>
+            <span class="value">{{ pct(headline.reference?.accuracy) }}</span>
+            <span class="foot">rho 恒为 1（与自身相关）</span>
+          </div>
+          <div v-if="headline.free" class="metric">
+            <span class="label">免费午餐档</span>
+            <span class="value small">{{ headline.free.level_id }}</span>
+            <span class="foot">
+              rho={{ ratio2(headline.free.spearman) }} · flip={{ flip3(headline.free.flip_rate) }} · 成本
+              {{ cost(headline.free.estimated_cost) }}
+            </span>
+          </div>
+          <div class="metric">
+            <span class="label">最低成本档</span>
+            <span class="value small">{{ headline.cheapest?.level_id ?? '—' }}</span>
+            <span class="foot">
+              成本 {{ cost(headline.cheapest?.estimated_cost) }} · 准确率 {{ pct(headline.cheapest?.accuracy) }}
+            </span>
           </div>
         </div>
+      </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>两两翻转矩阵</h2>
-            <span class="caption">行档 → 列档：预测标签发生变化的任务占比</span>
+      <div v-if="instrument" class="card">
+        <div class="metric-row">
+          <div class="metric">
+            <span class="label">覆盖率 coverage</span>
+            <span class="value">{{ pct(instrument.instrument?.coverage) }}</span>
+            <span class="foot">非 blocked 的占比——尺子是否还有读数</span>
           </div>
-          <div ref="matrixHost" class="chart"></div>
-          <div class="note">
-            对角线必然为 0。F4↔F5 全 0 表示“缩短时间窗”与“全保真”给出<em>完全相同</em>的判定；
-            F0↔F4 的高值则是同等成本下选错削减轴的真实代价。
+          <div class="metric">
+            <span class="label">准确率</span>
+            <span class="value">{{ pct(instrument.instrument?.accuracy) }}</span>
+            <span class="foot">label 通道</span>
+          </div>
+          <div class="metric">
+            <span class="label">任务数</span>
+            <span class="value">{{ int(instrument.task_count) }}</span>
+            <span class="foot">档位 {{ instrument.level_id ?? '—' }}</span>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>逐档明细</h2>
-          <span class="caption">成本与秩故意不单调：{{ ladderNote }}</span>
-        </div>
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>档</th>
-                <th>算子</th>
-                <th class="num">成本</th>
-                <th class="num">n</th>
-                <th class="num">准确率</th>
-                <th class="num">rho</th>
-                <th class="num">Kendall tau</th>
-                <th class="num">flip</th>
-                <th class="num">regress</th>
-                <th class="num">CR</th>
-                <th>闸门</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="rung in fidelity.rungs" :key="rung.level_id">
-                <td>
-                  {{ rung.level_id }}
-                  <span v-if="rung.is_reference" class="badge ref">参考</span>
-                </td>
-                <td class="mono">{{ rung.operator }}</td>
-                <td class="num">{{ rung.estimated_cost }}×</td>
-                <td class="num">{{ rung.n }}</td>
-                <td class="num">{{ rung.accuracy ?? 'n/a' }}</td>
-                <td class="num">{{ rung.spearman ?? 'n/a' }}</td>
-                <td class="num">{{ rung.kendall ?? 'n/a' }}</td>
-                <td class="num">{{ rung.flip_rate ?? 'n/a' }}</td>
-                <td class="num">{{ rung.regression_rate ?? 'n/a' }}</td>
-                <td class="num">{{ rung.calibration_ratio ?? 'n/a' }}</td>
-                <td>
-                  <span v-if="rung.is_reference" class="note">基线</span>
-                  <span v-else class="badge" :class="rung.verdict?.usable_as_proxy ? 'pass' : 'fail'">
-                    {{ rung.verdict?.usable_as_proxy ? '过' : '不过' }}
-                  </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </template>
-
-    <!-- tab 2: cost vs accuracy, then the distribution behind the mean -->
-    <template v-if="fidelity && tab === 1">
-      <div class="card">
-        <div class="card-head">
-          <h2>成本—准确率</h2>
-          <span class="caption">每个点是一个档位；同成本的两个点之间的距离就是“削减哪根轴”的价值</span>
-        </div>
-        <div ref="costHost" class="chart"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>逐任务 utility 分布</h2>
-          <span class="caption">箱线：每档在全部任务上的 utility 分布</span>
-        </div>
-        <div ref="perTaskHost" class="chart"></div>
-        <div class="note">
-          看分布而不是只均值：utility 的均值会被 <em>fs / 频带</em> 这类“我们故意喂了差数据”的合同检查抬高，
-          只看均值会得出“降保真几乎无损”的错误结论。
-        </div>
-      </div>
-    </template>
-
-    <!-- tab 3: per-task audit -->
-    <template v-if="fidelity && tab === 2">
-      <div class="card">
-        <div class="card-head">
-          <h2>逐任务判定</h2>
-          <span class="caption">前 {{ taskRows.length }} 个任务；单元格是 label 检查的判定</span>
-        </div>
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>任务</th>
-                <th v-for="level in levels" :key="level">{{ level }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in taskRows" :key="row.task_id">
-                <td class="mono" style="font-size: 11px">{{ row.task_id }}</td>
-                <td v-for="level in levels" :key="level">
-                  <span class="badge" :class="badgeClass(row.level[level])">{{ row.level[level] ?? '—' }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </template>
-
-    <!-- tab 4: event timeline -->
-    <template v-if="fidelity && tab === 3">
-      <div class="card">
-        <div class="card-head">
-          <h2>事件类型分布</h2>
-          <span class="caption">{{ events.length }} 个事件，全部落库、刷新可重放</span>
-        </div>
-        <div ref="timelineHost" class="chart"></div>
-      </div>
-    </template>
-
-    <!-- search channel: S/A -->
-    <template v-if="searchReport">
-      <div class="card">
+      <div v-if="searchReport" class="card">
         <div class="metric-row">
           <div class="metric">
             <span class="label">{{ isComparison ? '最快臂' : '本次臂' }}</span>
-            <span class="value">
-              {{ armRows?.[0]?.arm ?? '—' }}
-            </span>
+            <span class="value small">{{ armRows?.[0]?.arm ?? '—' }}</span>
             <span class="foot">
-              {{ searchReport.arms?.length ?? 0 }} 臂 × {{ searchReport.tasks?.length ?? 0 }} 任务 · 预算
-              {{ searchReport.budget }}
+              {{ int(searchReport.arms?.length) }} 臂 × {{ int(searchReport.tasks?.length) }} 任务 · 预算
+              {{ int(searchReport.budget) }}
             </span>
           </div>
           <div class="metric">
             <span class="label">首次命中成本</span>
-            <span class="value">
-              {{ armRows?.[0]?.mean_cost_to_first_correct ?? '未命中' }}
-            </span>
-            <span class="foot">
-              命中率 {{ Math.round((armRows?.[0]?.hit_rate ?? 0) * 100) }}%
-            </span>
+            <span class="value">{{ cost(armRows?.[0]?.mean_cost_to_first_correct) }}</span>
+            <span class="foot">命中率 {{ pct(armRows?.[0]?.hit_rate) }}</span>
           </div>
           <div class="metric">
             <span class="label">anchored_sct</span>
             <span class="value">
-              {{ armRows?.find((a) => a.arm === 'anchored_sct')?.mean_cost_to_first_correct ?? '—' }}
+              {{ cost(armRows?.find((a) => a.arm === 'anchored_sct')?.mean_cost_to_first_correct) }}
             </span>
             <span class="foot">{{ isComparison ? '本研究的锚定信用臂' : '本次未跑该臂' }}</span>
           </div>
           <div class="metric">
             <span class="label">墙钟</span>
-            <span class="value small">{{ searchReport.wall_seconds ?? '—' }}s</span>
-            <span class="foot">{{ observations.length }} 次真实执行</span>
+            <span class="value small">{{ dur(searchReport.wall_seconds) }}</span>
+            <span class="foot">{{ count(observations.length) }} 次真实执行</span>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>{{ isComparison ? '四臂：首次可验证正确之前的成本' : '本次臂：首次可验证正确之前的成本' }}</h2>
-          <span class="caption">红=命中率不足 100%，该臂根本没有可比的成本，不是“更便宜”</span>
-        </div>
-        <div ref="armHost" class="chart"></div>
-        <div class="note">
-          {{ searchReport.comparison?.note }}
-        </div>
+      <!-- tabs: sticky under the detail bar, generated per channel, no sliding indicator -->
+      <div v-if="tabs.length > 1" class="tabs tabs--sticky" role="tablist">
+        <button
+          v-for="item in tabs"
+          :key="item.key"
+          type="button"
+          role="tab"
+          :aria-selected="isView(item.key)"
+          :class="{ active: isView(item.key) }"
+          @click="view = item.key"
+        >
+          {{ item.label }}
+        </button>
       </div>
 
-      <!-- A single-arm run has nothing to pair against; showing an empty table with headers
-           reads as "no data yet" when the truth is "this run never had a comparison". -->
-      <div v-if="isComparison" class="card">
-        <div class="card-head">
-          <h2>配对差值 vs anchored_sct</h2>
-          <span class="caption">只在双方都命中的任务上配对；负值表示对方更省</span>
-        </div>
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>臂</th>
-                <th class="num">配对数 n</th>
-                <th class="num">平均差值</th>
-                <th>95% CI</th>
-                <th>读法</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="pair in pairedRows" :key="pair.arm">
-                <td class="mono">{{ pair.arm }}</td>
-                <td class="num">{{ pair.n }}</td>
-                <td class="num">{{ pair.mean_delta ?? '—' }}</td>
-                <td class="mono" style="font-size: 11px">
-                  {{ pair.ci95 ? `[${pair.ci95[0]}, ${pair.ci95[1]}]` : '—' }}
-                </td>
-                <td>
-                  <span
-                    v-if="!pair.ci95"
-                    class="note"
-                  >配对数不足，不给区间（一个差值没有区间，报区间等于编造）</span>
-                  <span
-                    v-else-if="pair.ci95[0] > 0 || pair.ci95[1] < 0"
-                    class="badge"
-                    :class="pair.mean_delta != null && pair.mean_delta < 0 ? 'pass' : 'fail'"
-                  >{{ pair.mean_delta != null && pair.mean_delta < 0 ? '更省' : '更贵' }}</span>
-                  <span v-else class="badge undetermined">区间跨 0</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>逐轮明细</h2>
-          <span class="caption">选一个 (任务, 臂) 看它每一轮买了什么、相信什么</span>
-        </div>
-        <div class="row" style="margin-bottom: 10px">
-          <label class="field">
-            任务
-            <select v-model="searchTaskId" style="width: 260px" @change="loadRounds">
-              <option v-for="task in searchReport.tasks ?? []" :key="task" :value="task">{{ task }}</option>
-            </select>
-          </label>
-          <label class="field">
-            臂
-            <select v-model="searchArm" style="width: 180px" @change="loadRounds">
-              <option v-for="arm in searchReport.arms ?? []" :key="arm" :value="arm">{{ arm }}</option>
-            </select>
-          </label>
-          <span class="spacer"></span>
-          <span v-if="searchRounds" class="note">
-            {{ searchRounds.rounds.length }} 轮 · 花掉 {{ searchRounds.spent }} ·
-            停止原因 {{ searchRounds.stop_reason }}
-          </span>
-        </div>
-
-        <div v-if="currentResult" class="panel-grid two">
-          <div>
+      <!-- fidelity 1: ladder + flip matrix -->
+      <section v-if="fidelity" v-show="isView('ladder')" class="section" role="tabpanel">
+        <div class="panel-grid two">
+          <div class="card chart-card">
             <div class="card-head">
-              <h2 style="font-size: 13px">学习曲线</h2>
-              <span class="caption">蓝=策略相信的最高后验；绿=实际已找到正确</span>
+              <h2 class="chart-title">rho 与翻转率</h2>
+              <span class="caption">柱=rho(utility)，折线=逐任务 label 翻转率</span>
             </div>
-            <div ref="curveHost" class="chart"></div>
+            <div ref="rhoHost" class="chart" role="img" aria-label="各档与全保真的排序相关 rho 与逐任务 label 翻转率"></div>
+            <div class="chart-foot note">
+              F 闸门要求 <em>rho≥0.8 且 CR≤0.25</em>。rho 为负意味着降低保真后排序<em>反转</em>，
+              也就是“更便宜反而看起来更好”。
+            </div>
           </div>
-          <div>
+
+          <div class="card chart-card">
             <div class="card-head">
-              <h2 style="font-size: 13px">后验排序</h2>
-              <span class="caption">前 14 个；绿=最终被选中</span>
+              <h2 class="chart-title">两两翻转矩阵</h2>
+              <span class="caption">行档 → 列档：预测标签发生变化的任务占比</span>
             </div>
-            <div ref="posteriorHost" class="chart"></div>
+            <div
+              ref="matrixHost"
+              class="chart"
+              role="img"
+              aria-label="两两档位互换后 label 判定发生翻转的任务占比矩阵"
+            ></div>
+            <div class="chart-foot note">
+              对角线必然为 0。F4↔F5 全 0 表示“缩短时间窗”与“全保真”给出<em>完全相同</em>的判定；
+              F0↔F4 的高值则是同等成本下选错削减轴的真实代价。
+            </div>
           </div>
         </div>
 
-        <div v-if="searchRounds?.score" class="note" style="margin-top: 8px">
-          选中 {{ searchRounds.selected_candidate_id ?? '—' }} ·
-          全保真判定 {{ searchRounds.confirmation?.label_outcome ?? '—' }} ·
-          首次命中成本 {{ searchRounds.score.first_correct_cost ?? '未命中' }}
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">逐档明细</h2>
+            <span class="caption">成本与秩故意不单调：{{ ladderNote }}</span>
+          </div>
+          <div class="scroll-x table-viewport">
+            <table class="table-compact">
+              <caption>{{ count(fidelity.rungs.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">档</th>
+                  <th scope="col">算子</th>
+                  <th scope="col" class="num">成本</th>
+                  <th scope="col" class="num">n</th>
+                  <th scope="col" class="num">准确率</th>
+                  <th scope="col" class="num">rho</th>
+                  <th scope="col" class="num">Kendall tau</th>
+                  <th scope="col" class="num">flip</th>
+                  <th scope="col" class="num">regress</th>
+                  <th scope="col" class="num">CR</th>
+                  <th scope="col">闸门</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="rung in fidelity.rungs" :key="rung.level_id">
+                  <th scope="row">
+                    {{ rung.level_id }}
+                    <span v-if="rung.is_reference" class="badge badge--sm ref">参考</span>
+                  </th>
+                  <td class="mono">{{ rung.operator }}</td>
+                  <td class="num">{{ cost(rung.estimated_cost) }}</td>
+                  <td class="num">{{ int(rung.n) }}</td>
+                  <td class="num">{{ pct(rung.accuracy) }}</td>
+                  <td class="num">{{ ratio2(rung.spearman) }}</td>
+                  <td class="num">{{ ratio2(rung.kendall) }}</td>
+                  <td class="num">{{ flip3(rung.flip_rate) }}</td>
+                  <td class="num">{{ flip3(rung.regression_rate) }}</td>
+                  <td class="num">{{ flip3(rung.calibration_ratio) }}</td>
+                  <td>
+                    <span v-if="rung.is_reference" class="tag">基线</span>
+                    <span v-else class="badge badge--sm" :class="rung.verdict?.usable_as_proxy ? 'pass' : 'fail'">
+                      {{ rung.verdict?.usable_as_proxy ? '过' : '不过' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- fidelity 2: cost vs accuracy, then the distribution behind the mean -->
+      <section v-if="fidelity" v-show="isView('cost')" class="section" role="tabpanel">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 class="chart-title">省下的成本有没有买走准确率</h2>
+            <span class="caption">每个点是一个档位；同成本两点的高度差＝削减哪根轴的价值</span>
+          </div>
+          <div
+            ref="costHost"
+            class="chart"
+            role="img"
+            aria-label="各档估计成本与 label 准确率的散点：左上为又便宜又准"
+          ></div>
+          <div class="chart-foot note">
+            F4 与 F0/F2 成本相同（0.25×），差别只在<em>削减哪根轴</em>：缩短时间窗几乎无损，
+            降采样跨越 Hilbert 解调则毁掉故障谱线。
+          </div>
         </div>
 
-        <div v-if="searchRounds?.rounds?.length" class="scroll-x" style="margin-top: 10px">
-          <table>
-            <thead>
-              <tr>
-                <th class="num">轮</th>
-                <th>候选</th>
-                <th>档</th>
-                <th>原因</th>
-                <th class="num">后验均值</th>
-                <th class="num">预测成本</th>
-                <th class="num">实际成本</th>
-                <th class="num">累计</th>
-                <th>判定</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in searchRounds.rounds.slice(0, 80)" :key="row.round_index">
-                <td class="num">{{ row.round_index }}</td>
-                <td class="mono" style="font-size: 11px">{{ row.candidate_id.slice(-10) }}</td>
-                <td class="mono">{{ row.level_id }}</td>
-                <td class="note">{{ row.reason }}</td>
-                <td class="num">{{ row.posterior_mean?.toFixed?.(4) ?? row.posterior_mean }}</td>
-                <td class="num">{{ row.predicted_cost }}</td>
-                <td class="num">{{ row.actual_cost }}</td>
-                <td class="num">{{ row.spent_after }}</td>
-                <td>
-                  <span v-if="row.label_outcome" class="badge" :class="badgeClass(row.label_outcome)">
-                    {{ row.label_outcome }}
-                  </span>
-                  <span v-else class="note">—</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 class="chart-title">均值之外：逐任务 utility 分布</h2>
+            <span class="caption">箱线：每档在全部任务上的 utility 分布</span>
+          </div>
+          <div ref="perTaskHost" class="chart" role="img" aria-label="各档在所有任务上的 utility 箱线分布"></div>
+          <div class="chart-foot note">
+            看分布而不是只均值：utility 的均值会被 <em>fs / 频带</em> 这类“我们故意喂了差数据”的合同检查抬高，
+            只看均值会得出“降保真几乎无损”的错误结论。
+          </div>
         </div>
-      </div>
+      </section>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>组件信用</h2>
-          <span class="caption">灰=共享前缀（几乎所有候选都有），紫=真正有区分力的组件</span>
+      <!-- fidelity 3: per-task audit -->
+      <section v-if="fidelity" v-show="isView('tasks')" class="section" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">逐任务判定</h2>
+            <span class="caption">单元格是 label 检查的判定：通过 / 失败 / 阻塞 / 未判定</span>
+          </div>
+          <div class="scroll-x table-viewport">
+            <table class="table-compact">
+              <caption>{{ count(taskRows.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">任务</th>
+                  <th v-for="level in levels" :key="level" scope="col">{{ level }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in taskRows" :key="row.task_id">
+                  <th scope="row" class="cell-id">{{ row.task_id }}</th>
+                  <td v-for="level in levels" :key="level">
+                    <span class="badge badge--sm" :class="badgeClass(row.level[level])">
+                      {{ row.level[level] ?? '—' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
-        <div ref="creditHost" class="chart"></div>
-        <div class="note">
-          这条图是本研究最重要的负结果所在：共享前缀拿到了大部分信用，而决定诊断答案的
-          包络带宽只分到很小一份。信用单元必须包含改变输出的参数，否则锚定会奖励“所有候选都一样”的部分。
-        </div>
-      </div>
-    </template>
+      </section>
 
-    <!-- instrument channel -->
-    <template v-if="instrument">
-      <div class="card">
-        <div class="card-head">
-          <h2>逐任务判定（M 通道）</h2>
-          <span class="caption">全部任务跑同一候选、全保真：这是在量尺子，不是在比工作流</span>
+      <!-- fidelity 4: event timeline -->
+      <section v-if="fidelity" v-show="isView('events')" class="section" role="tabpanel">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 class="chart-title">事件类型分布</h2>
+            <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
+          </div>
+          <div ref="timelineHost" class="chart" role="img" aria-label="按事件类型计数，红=失败、绿=完成、蓝=其他"></div>
+          <div class="chart-foot note">若几乎全是 blocked，问题在量具不在工作流。</div>
         </div>
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th>任务</th>
-                <th>label</th>
-                <th class="num">utility</th>
-                <th class="num">coverage</th>
-                <th>counts</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in instrumentRows" :key="row.task_id">
-                <td class="mono" style="font-size: 11px">{{ row.task_id }}</td>
-                <td>
-                  <span class="badge" :class="badgeClass(row.label_outcome)">{{ row.label_outcome ?? '—' }}</span>
-                </td>
-                <td class="num">{{ row.raw_utility }}</td>
-                <td class="num">{{ row.coverage }}</td>
-                <td class="mono" style="font-size: 11px">{{ JSON.stringify(row.counts) }}</td>
-              </tr>
-            </tbody>
-          </table>
+      </section>
+
+      <!-- search 1: four-arm comparison -->
+      <section v-if="searchReport" v-show="isView('arms')" class="section" role="tabpanel">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 class="chart-title">
+              {{ isComparison ? '谁先拿到可验证正确结论' : '本次臂：首次可验证正确之前的成本' }}
+            </h2>
+            <span class="caption">横轴=首次命中前的花费，越短越快；`未命中` 不代表更便宜</span>
+          </div>
+          <div ref="armHost" class="chart" role="img" aria-label="各臂首次命中成本对比，未命中的臂标注未命中"></div>
+          <div class="chart-foot note">{{ searchReport.comparison?.note }}</div>
         </div>
-      </div>
-    </template>
+
+        <!-- A single-arm run has nothing to pair against; showing an empty table with headers
+             reads as "no data yet" when the truth is "this run never had a comparison". -->
+        <div v-if="isComparison" class="card">
+          <div class="card-head">
+            <h2 class="chart-title">配对差值 vs anchored_sct</h2>
+            <span class="caption">只在双方都命中的任务上配对；负值表示对方更省</span>
+          </div>
+          <div class="scroll-x">
+            <table>
+              <caption>{{ count(pairedRows.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">臂</th>
+                  <th scope="col" class="num">配对数 n</th>
+                  <th scope="col" class="num">平均差值</th>
+                  <th scope="col">95% CI</th>
+                  <th scope="col">读法</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="pair in pairedRows" :key="pair.arm">
+                  <th scope="row" class="mono">{{ pair.arm }}</th>
+                  <td class="num">{{ int(pair.n) }}</td>
+                  <td class="num">{{ ratio2(pair.mean_delta) }}</td>
+                  <td class="mono">
+                    {{ pair.ci95 ? `[${ratio2(pair.ci95[0])}, ${ratio2(pair.ci95[1])}]` : '—' }}
+                  </td>
+                  <td>
+                    <span v-if="!pair.ci95" class="subline">
+                      配对数不足，不给区间（一个差值没有区间，报区间等于编造）
+                    </span>
+                    <span
+                      v-else-if="pair.ci95[0] > 0 || pair.ci95[1] < 0"
+                      class="badge badge--sm"
+                      :class="pair.mean_delta != null && pair.mean_delta < 0 ? 'pass' : 'fail'"
+                    >
+                      {{ pair.mean_delta != null && pair.mean_delta < 0 ? '更省' : '更贵' }}
+                    </span>
+                    <span v-else class="badge badge--sm undetermined">区间跨 0</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- search 2: per-round detail -->
+      <section v-if="searchReport" v-show="isView('rounds')" class="section" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">逐轮明细</h2>
+            <span class="caption">选一个 (任务, 臂) 看它每一轮买了什么、相信什么</span>
+          </div>
+
+          <div class="row" style="margin-bottom: 10px">
+            <label class="field">
+              任务
+              <select v-model="searchTaskId" style="width: 280px" @change="loadRounds">
+                <option v-for="task in searchReport.tasks ?? []" :key="task" :value="task">{{ task }}</option>
+              </select>
+            </label>
+            <label class="field">
+              臂
+              <select v-model="searchArm" style="width: 200px" @change="loadRounds">
+                <option v-for="arm in searchReport.arms ?? []" :key="arm" :value="arm">{{ arm }}</option>
+              </select>
+            </label>
+            <span class="spacer"></span>
+            <span v-if="searchRounds" class="tagline">
+              <span class="tag tag--num">{{ count(searchRounds.rounds.length) }} 轮</span>
+              <span class="tag">花掉 {{ cost(searchRounds.spent) }}</span>
+              <span class="tag">{{ searchRounds.stop_reason }}</span>
+            </span>
+          </div>
+
+          <!-- one (task, arm) failing to load is a local miss, never a page failure -->
+          <div v-if="roundsError" class="alert alert--warning" role="status">
+            <div class="alert__title">这一组的逐轮记录没取到</div>
+            <div class="alert__body">{{ roundsError }}</div>
+          </div>
+
+          <div v-if="currentResult" class="panel-grid two">
+            <div>
+              <div class="card-head">
+                <h2 class="chart-title">策略什么时候开始相信正确答案</h2>
+                <span class="caption">蓝=策略相信的最高后验；绿阶跃=实际已找到正确</span>
+              </div>
+              <div ref="curveHost" class="chart" role="img" aria-label="学习曲线：最高后验均值与已找到正确随累计花费的变化"></div>
+            </div>
+            <div>
+              <div class="card-head">
+                <h2 class="chart-title">后验排序（前 {{ POSTERIOR_TOP }}）</h2>
+                <span class="caption">共 {{ count(currentResult.posteriors.length) }} 个候选；绿=最终被选中</span>
+              </div>
+              <div ref="posteriorHost" class="chart" role="img" aria-label="候选后验均值排序，被选中的候选标绿"></div>
+            </div>
+          </div>
+
+          <div v-if="searchRounds?.score" class="note" style="margin-top: 8px">
+            选中 {{ searchRounds.selected_candidate_id ?? '—' }} ·
+            全保真判定 {{ searchRounds.confirmation?.label_outcome ?? '—' }} ·
+            首次命中成本 {{ cost(searchRounds.score.first_correct_cost) }}
+          </div>
+
+          <div v-if="searchRounds?.rounds?.length" class="scroll-x table-viewport" style="margin-top: 10px">
+            <table>
+              <caption>{{ count(searchRounds.rounds.length) }} 行，按轮次升序</caption>
+              <thead>
+                <tr>
+                  <th scope="col" class="num">轮</th>
+                  <th scope="col">候选</th>
+                  <th scope="col">档</th>
+                  <th scope="col">原因</th>
+                  <th scope="col" class="num">后验均值</th>
+                  <th scope="col" class="num">预测成本</th>
+                  <th scope="col" class="num">实际成本</th>
+                  <th scope="col" class="num">累计</th>
+                  <th scope="col">判定</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in searchRounds.rounds" :key="row.round_index">
+                  <td class="num">{{ int(row.round_index) }}</td>
+                  <!-- full id: truncating it invents a second candidate with the same label -->
+                  <td class="cell-id">{{ row.candidate_id }}</td>
+                  <td class="mono">{{ row.level_id }}</td>
+                  <!-- payload column stays at body size and wraps; it is the most informative
+                       cell in the table and must not be demoted to a caption style -->
+                  <td class="payload">{{ row.reason }}</td>
+                  <td class="num">{{ post4(row.posterior_mean) }}</td>
+                  <td class="num">{{ cost(row.predicted_cost) }}</td>
+                  <td class="num">{{ cost(row.actual_cost) }}</td>
+                  <td class="num">{{ cost(row.spent_after) }}</td>
+                  <td>
+                    <span v-if="row.label_outcome" class="badge badge--sm" :class="badgeClass(row.label_outcome)">
+                      {{ row.label_outcome }}
+                    </span>
+                    <span v-else class="badge badge--sm undetermined">—</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- search 3: component credit -->
+      <section v-if="searchReport" v-show="isView('credit')" class="section" role="tabpanel">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 class="chart-title">信用被谁拿走（前 {{ CREDIT_TOP }}）</h2>
+            <span class="caption">灰=共享前缀（几乎所有候选都有），紫=真正有区分力的组件</span>
+          </div>
+          <div ref="creditHost" class="chart" role="img" aria-label="组件信用排序，共享前缀为灰色、有区分力的组件为紫色"></div>
+          <div class="chart-foot note">
+            这条图是本研究最重要的负结果所在：共享前缀拿到了大部分信用，而决定诊断答案的
+            包络带宽只分到很小一份。信用单元必须包含改变输出的参数，否则锚定会奖励“所有候选都一样”的部分。
+          </div>
+        </div>
+      </section>
+
+      <!-- search 4: events -->
+      <section v-if="searchReport" v-show="isView('events')" class="section" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">事件时间线</h2>
+            <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
+          </div>
+          <EventTimeline :events="events" />
+        </div>
+      </section>
+
+      <!-- instrument 1: verdicts -->
+      <section v-if="instrument" v-show="isView('verdict')" class="section" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">逐任务判定（M 通道）</h2>
+            <span class="caption">全部任务跑同一候选、全保真：这是在量尺子，不是在比工作流</span>
+          </div>
+          <div class="scroll-x table-viewport">
+            <table>
+              <caption>{{ count(instrumentRows.length) }} 行</caption>
+              <thead>
+                <tr>
+                  <th scope="col">任务</th>
+                  <th scope="col">label</th>
+                  <th scope="col" class="num">utility</th>
+                  <th scope="col" class="num">coverage</th>
+                  <th scope="col">counts</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in instrumentRows" :key="row.task_id">
+                  <th scope="row" class="cell-id">{{ row.task_id }}</th>
+                  <td>
+                    <span class="badge badge--sm" :class="badgeClass(row.label_outcome)">
+                      {{ row.label_outcome ?? '—' }}
+                    </span>
+                  </td>
+                  <td class="num">{{ ratio2(row.raw_utility) }}</td>
+                  <td class="num">{{ pct(row.coverage) }}</td>
+                  <td class="mono">{{ JSON.stringify(row.counts) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- instrument 2: events -->
+      <section v-if="instrument" v-show="isView('events')" class="section" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="chart-title">事件时间线</h2>
+            <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
+          </div>
+          <EventTimeline :events="events" />
+        </div>
+      </section>
+    </div>
   </div>
 </template>
