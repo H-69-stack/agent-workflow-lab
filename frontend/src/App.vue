@@ -9,6 +9,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, type LabStatus } from './api'
+import LayoutTools from './components/LayoutTools.vue'
 
 const route = useRoute()
 
@@ -213,6 +214,7 @@ watch(
 
     <main id="main" class="main" tabindex="-1">
       <div class="page">
+        <LayoutTools />
         <div v-if="failure && !alertDismissed" class="alert alert--danger" role="alert">
           <button
             type="button"

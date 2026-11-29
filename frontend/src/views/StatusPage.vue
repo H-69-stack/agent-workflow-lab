@@ -8,8 +8,9 @@
  * directory in the wrong place.
  */
 import { computed, onMounted, ref } from 'vue'
-import { api, type LabStatus, type LLMStatus } from '../api'
+import { api, getAuthToken, setAuthToken, type LabStatus, type LLMStatus } from '../api'
 import { count, cost, int, ratio2 } from '../format'
+import WorkspacePanel from '../components/WorkspacePanel.vue'
 
 const status = ref<LabStatus | null>(null)
 const catalog = ref<Record<string, any> | null>(null)
@@ -18,6 +19,8 @@ const pingResult = ref<Record<string, any> | null>(null)
 const pinging = ref(false)
 const failure = ref('')
 const loading = ref(true)
+const tokenDraft = ref(getAuthToken())
+const tokenSaved = ref(getAuthToken())
 
 const load = async () => {
   loading.value = true
@@ -49,6 +52,11 @@ const ping = async () => {
   }
 }
 
+const saveToken = () => {
+  setAuthToken(tokenDraft.value.trim())
+  tokenSaved.value = getAuthToken()
+}
+
 onMounted(load)
 
 const check = (value?: boolean) => (value ? 'pass' : 'fail')
@@ -69,7 +77,7 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
 </script>
 
 <template>
-  <div class="page">
+  
     <header class="page-head">
       <div class="page-head-main">
         <div>
@@ -102,11 +110,11 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
 
     <template v-if="status">
       <!-- readiness first: this is the page's question, everything below is the evidence -->
-      <div class="card">
-        <div class="card-head">
+      <WorkspacePanel panel-id="status-readiness" title="五道门是否都打开">
+        <template #head>
           <h2>五道门是否都打开</h2>
           <span class="caption">任一项不满足都跑不了实验；每项下面给出实际路径与数量</span>
-        </div>
+        </template>
         <div class="metric-row">
           <div v-for="item in readiness" :key="item.label" class="metric">
             <span class="label">{{ item.label }}</span>
@@ -122,13 +130,13 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
             缺的是：{{ failing.map((item) => item.label).join('、') }}。下面的卡片给出各自的解析结果。
           </div>
         </div>
-      </div>
+      </WorkspacePanel>
 
       <div class="panel-grid two">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="status-workspace" title="工作区">
+          <template #head>
             <h2>工作区</h2>
-          </div>
+          </template>
           <div class="scroll-x">
             <table class="table-compact">
               <tbody>
@@ -147,15 +155,15 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
 
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="status-main-system" title="主系统耦合面（只读）">
+          <template #head>
             <h2>主系统耦合面（只读）</h2>
             <span class="badge" :class="check(status.main_system?.exists)">
               {{ status.main_system?.exists ? '可达' : '不可达' }}
             </span>
-          </div>
+          </template>
           <div class="scroll-x">
             <table class="table-compact">
               <tbody>
@@ -182,17 +190,17 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </div>
 
       <div class="panel-grid three" style="margin-top: 16px">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="status-taskset" title="任务集">
+          <template #head>
             <h2>任务集</h2>
             <span class="badge" :class="check(status.taskset?.loaded)">
               {{ status.taskset?.loaded ? '就绪' : '缺失' }}
             </span>
-          </div>
+          </template>
           <div class="metric-row">
             <div class="metric">
               <span class="label">任务</span>
@@ -218,15 +226,15 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               </span>
             </div>
           </div>
-        </div>
+        </WorkspacePanel>
 
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="status-classifiers" title="量具（评测分类器）">
+          <template #head>
             <h2>量具（评测分类器）</h2>
             <span class="badge" :class="check(status.classifiers?.detail?.available)">
               {{ status.classifiers?.detail?.available ? '就绪' : '缺失' }}
             </span>
-          </div>
+          </template>
           <div class="note">
             这些分类器是<em>量具</em>，不是被优化对象；全程只读、绝不重训（按录音切分留出集）。
           </div>
@@ -249,13 +257,13 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
 
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="status-registry" title="注册表面">
+          <template #head>
             <h2>注册表面</h2>
             <span class="tag">{{ int(status.registry?.skill_count) }} 技能</span>
-          </div>
+          </template>
           <div class="metric-row">
             <div class="metric">
               <span class="label">legacy</span>
@@ -284,16 +292,65 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               </li>
             </ul>
           </div>
-        </div>
+        </WorkspacePanel>
       </div>
 
-      <div class="card" style="margin-top: 16px">
-        <div class="card-head">
+      <WorkspacePanel panel-id="status-auth" title="访问鉴权" style="margin-top: 16px">
+        <template #head>
+          <h2>访问鉴权</h2>
+          <span class="badge" :class="status.security?.auth_enabled ? 'ref' : 'info'">
+            {{ status.security?.auth_enabled ? '已开启' : '开放模式' }}
+          </span>
+        </template>
+        <div class="note">
+          后端默认<em>开放</em>（本机使用）。若后端设了 <code>WRL_AUTH_TOKEN</code>，所有 /api 请求都要带
+          <code>Authorization: Bearer</code>——在这里填入同一个 token，前端就会自动附带；留空即不附带头。
+        </div>
+        <div class="scroll-x" style="margin-top: 10px">
+          <table class="table-compact">
+            <tbody>
+              <tr>
+                <th scope="row" style="width: 130px">模式</th>
+                <td class="mono">{{ status.security?.auth || 'open' }}</td>
+              </tr>
+              <tr>
+                <th scope="row">服务端提示</th>
+                <td class="mono">{{ status.security?.token_hint || '—' }}</td>
+              </tr>
+              <tr>
+                <th scope="row">CORS 来源</th>
+                <td class="payload">{{ (status.security?.cors_origins ?? []).join(' · ') || '—' }}</td>
+              </tr>
+              <tr>
+                <th scope="row">每分钟限流</th>
+                <td class="num">{{ int(status.security?.rate_limit_per_minute) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top: 12px; align-items: flex-end; gap: 10px">
+          <label class="field" style="flex: 1; min-width: 260px">
+            本地访问令牌
+            <input
+              v-model="tokenDraft"
+              type="password"
+              autocomplete="off"
+              placeholder="留空 = 不附带头"
+              style="width: 100%"
+            />
+          </label>
+          <button type="button" :disabled="tokenDraft.trim() === tokenSaved" @click="saveToken">保存令牌</button>
+          <span v-if="tokenSaved" class="tag tag--sm">已保存</span>
+        </div>
+      </WorkspacePanel>
+
+      <WorkspacePanel panel-id="status-llm" title="语言模型接入" style="margin-top: 16px">
+        <template #head>
           <h2>语言模型接入</h2>
           <span class="badge" :class="llmStatus?.configured ? 'pass' : 'blocked'">
             {{ llmStatus?.configured ? '已配置' : '未配置' }}
           </span>
-        </div>
+        </template>
         <div class="note">
           模型只负责<em>提议</em>结构编辑；图由确定性 Python 函数改写。提议被拒是记录下来的结果，
           不是异常——所以提议有效率本身可被报告。
@@ -348,13 +405,13 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
             </span>
           </template>
         </div>
-      </div>
+      </WorkspacePanel>
 
-      <div class="card" style="margin-top: 16px">
-        <div class="card-head">
+      <WorkspacePanel panel-id="status-ladder" title="保真阶梯" style="margin-top: 16px">
+        <template #head>
           <h2>保真阶梯</h2>
           <span class="caption">成本与秩故意脱离单调——这正是被检验的假设之一</span>
-        </div>
+        </template>
         <div class="scroll-x table-viewport">
           <table>
             <caption>{{ int(status.fidelity_ladder?.length) }} 行</caption>
@@ -390,13 +447,13 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
               : ''
           }}
         </div>
-      </div>
+      </WorkspacePanel>
 
-      <div class="card" style="margin-top: 16px">
-        <div class="card-head">
+      <WorkspacePanel panel-id="status-capabilities" title="内核能力" style="margin-top: 16px">
+        <template #head>
           <h2>内核能力（{{ int(catalog?.capabilities?.length) }}）</h2>
           <span class="caption">确定性 numpy/scipy 实现，无 LLM——被测量的是结构与保真，不是模型噪声</span>
-        </div>
+        </template>
         <div class="scroll-x table-viewport">
           <table>
             <caption>{{ int(catalog?.capabilities?.length) }} 行</caption>
@@ -427,12 +484,11 @@ const failing = computed(() => readiness.value.filter((item) => !item.ok))
             </tbody>
           </table>
         </div>
-      </div>
+      </WorkspacePanel>
     </template>
 
     <div v-else-if="!loading" class="empty">
       <div class="empty-title">读不到状态。</div>
       <div class="empty-hint">后端可能没启动；健康检查在 /api/health。</div>
     </div>
-  </div>
 </template>

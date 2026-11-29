@@ -2571,3 +2571,72 @@ pre.code-block {
 .legend__swatch--no-counterpart {
   background: var(--warning-fg);
 }
+
+
+/* ==========================================================================
+   可自定义布局（workspace layout）
+   进入「自定义布局」后：卡片可拖动换位、右下角手柄改高度、整行切换宽度、
+   双击标题折叠。普通浏览下卡片只是普通文档流，不干扰表格选择与图表操作。
+   ========================================================================== */
+.layout-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-height: 32px;
+  margin-bottom: var(--sp-3);
+}
+
+.workspace-panel {
+  position: relative;
+}
+.workspace-panel[style*='--panel-height'] > .workspace-panel__body {
+  min-height: var(--panel-height, auto);
+  overflow: auto;
+}
+.workspace-panel.is-collapsed > .workspace-panel__body {
+  display: none;
+}
+.workspace-panel__head {
+  cursor: default;
+}
+.workspace-panel.is-layout-editing .workspace-panel__head {
+  cursor: grab;
+  outline: 1px dashed var(--accent-border);
+  outline-offset: -2px;
+}
+.workspace-panel.is-layout-editing .workspace-panel__head:active {
+  cursor: grabbing;
+}
+.workspace-panel__title {
+  min-width: 0;
+}
+.workspace-panel__controls {
+  display: flex;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.workspace-panel__resize {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.workspace-panel__resize span {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-right: 2px solid var(--border-strong);
+  border-bottom: 2px solid var(--border-strong);
+  border-bottom-right-radius: 3px;
+}
+.workspace-panel__resize:hover span,
+.workspace-panel__resize:focus-visible span {
+  border-color: var(--accent);
+}

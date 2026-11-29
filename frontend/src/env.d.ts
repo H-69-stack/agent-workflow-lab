@@ -5,8 +5,3 @@ declare module '*.vue' {
   const component: DefineComponent<{}, {}, any>
   export default component
 }
-
-declare module 'plotly.js-dist-min' {
-  const Plotly: any
-  export default Plotly
-}

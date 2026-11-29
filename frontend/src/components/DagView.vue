@@ -10,7 +10,7 @@
  * Colour lives in CSS classes, not attributes: SVG honours `var()`, and a literal here would
  * be a fourth copy of the palette that survives the next theme change.
  */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { GraphNodeDTO } from '../api'
 
 const props = defineProps<{
@@ -122,10 +122,17 @@ const curve = (from: Laid, to: Laid) => {
 }
 
 const levelX = (depth: number) => ORIGIN + depth * (WIDTH + GAP_X)
+const scroller = ref<HTMLElement | null>(null)
+function onKey(event: KeyboardEvent) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  event.preventDefault()
+  scroller.value?.scrollBy({ left: event.key === 'ArrowRight' ? 200 : -200, behavior: 'smooth' })
+}
 </script>
 
 <template>
-  <div class="dag-wrap">
+  <div class="dag-meta">结构图 · 共 {{ nodes.length }} 节点 / {{ layout.levels.length }} 层 · 左右拖动查看</div>
+  <div ref="scroller" class="dag-wrap" tabindex="0" role="group" aria-label="候选工作流关系图，可横向滚动，焦点在图上时用左右方向键平移" @keydown="onKey">
     <svg :width="layout.width" :height="layout.height" class="dag">
       <defs>
         <marker id="dag-arrow" markerWidth="7" markerHeight="6" refX="9" refY="3" orient="auto">

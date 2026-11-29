@@ -11,6 +11,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { api, type CandidateDTO, type GraphNodeDTO, type LLMMutation, type LLMMutationAction, type TaskRow } from '../api'
 import { count, cost, int, post4 } from '../format'
 import DagView from '../components/DagView.vue'
+import WorkspacePanel from '../components/WorkspacePanel.vue'
 
 const tasks = ref<TaskRow[]>([])
 const taskId = ref('')
@@ -132,7 +133,7 @@ const flatness = computed(() => {
 </script>
 
 <template>
-  <div class="page">
+  
     <header class="page-head">
       <div class="page-head-main">
         <div>
@@ -150,20 +151,22 @@ const flatness = computed(() => {
       <div class="alert__body">{{ failure }}</div>
     </div>
 
-    <div class="card">
-      <div class="row" style="align-items: flex-end">
-        <label class="field" style="flex: 1; min-width: 320px">
+    <WorkspacePanel panel-id="candidates-task" title="任务选择">
+      <template #head>
+        <div class="row" style="align-items: flex-end; flex: 1">
+          <label class="field" style="flex: 1; min-width: 320px">
           任务（带 label 检查的 diagnosis 任务）
-          <select v-model="taskId" style="width: 100%">
-            <option v-for="task in tasks" :key="task.task_id" :value="task.task_id">
-              {{ task.task_id }} · {{ task.dataset }} · 真值 {{ task.label }}
-            </option>
-          </select>
-        </label>
-        <button type="button" :disabled="loading" :class="{ 'is-loading': loading }" @click="loadCandidates">
-          {{ loading ? '枚举中…' : '重新枚举' }}
-        </button>
-      </div>
+            <select v-model="taskId" style="width: 100%">
+              <option v-for="task in tasks" :key="task.task_id" :value="task.task_id">
+                {{ task.task_id }} · {{ task.dataset }} · 真值 {{ task.label }}
+              </option>
+            </select>
+          </label>
+          <button type="button" :disabled="loading" :class="{ 'is-loading': loading }" @click="loadCandidates">
+            {{ loading ? '枚举中…' : '重新枚举' }}
+          </button>
+        </div>
+      </template>
 
       <div class="form-hint-live" style="margin-top: 10px">
         计算平坦性：{{ flatness.text }}
@@ -210,14 +213,14 @@ const flatness = computed(() => {
           <span class="foot">节点数相同的图才算同一个深度</span>
         </div>
       </div>
-    </div>
+    </WorkspacePanel>
 
     <div class="panel-grid two" style="margin-top: 16px">
-      <div class="card">
-        <div class="card-head">
+      <WorkspacePanel panel-id="candidates-list" title="候选列表">
+        <template #head>
           <h2>候选列表</h2>
           <span class="caption">{{ count(candidates.length) }} 个 · 点击选中看结构</span>
-        </div>
+        </template>
         <div v-if="loading" class="sk sk--table"></div>
         <div v-else-if="!candidates.length" class="empty">
           <div class="empty-title">这个任务没有候选。</div>
@@ -252,13 +255,13 @@ const flatness = computed(() => {
             </tbody>
           </table>
         </div>
-      </div>
+      </WorkspacePanel>
 
-      <div class="card">
-        <div class="card-head">
+      <WorkspacePanel panel-id="candidates-structure" title="结构">
+        <template #head>
           <h2>结构</h2>
           <span class="caption">{{ selected?.reason }}</span>
-        </div>
+        </template>
         <DagView v-if="selected" :nodes="selected.graph.nodes" :resolvable="resolvableSkills" />
         <div v-else class="empty">
           <div class="empty-title">还没有选中候选。</div>
@@ -291,14 +294,14 @@ const flatness = computed(() => {
             </table>
           </div>
         </div>
-      </div>
+      </WorkspacePanel>
     </div>
 
-    <div class="card" style="margin-top: 16px">
-      <div class="card-head">
+    <WorkspacePanel panel-id="candidates-proposal" title="让模型提议一次结构编辑" style="margin-top: 16px">
+      <template #head>
         <h2>让模型提议一次结构编辑</h2>
         <span class="tag">{{ int(menu.length) }} 个合法动作</span>
-      </div>
+      </template>
 
       <div class="note">
         模型只从下面这份<em>封闭清单</em>里选，清单由当前图算出；真正改图的是确定性 Python 函数。
@@ -393,6 +396,5 @@ const flatness = computed(() => {
           而提议有效率表需要的正是这个。执行子图是单独一步，否则论文里的成本账无法归因。
         </div>
       </div>
-    </div>
-  </div>
+    </WorkspacePanel>
 </template>

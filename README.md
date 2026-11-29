@@ -117,7 +117,9 @@ workflow-research-lab/
 │   ├── styles.css       全部 CSS token（--surface-*、--text-*、--series-* …）与组件类
 │   ├── tokens.ts        canvas 侧唯一允许出现色值字面量的地方（含 :root 的 fallback 副本）
 │   ├── format.ts        数字/时间/事件文案唯一入口（百分比、U+2212、—/n/a/未命中）
-│   └── components/      DagView（手写 SVG）、EventTimeline（分页 200 条）
+│   ├── workspaceLayout.ts  可开关布局编辑模式（拖动换位/缩放/折叠，按 route 持久化）
+│   └── components/      DagView（手写 SVG）、EventTimeline（分页 200 条）、
+│                        WorkspacePanel（可重排卡片）、LayoutTools（布局工具栏）
 ├── backend/tests/       7 个检查脚本（python -m tests.run_all）
 ├── backend/scripts/     3 个复现脚本（空间上限 → 四臂扫描 → 汇总）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
@@ -459,3 +461,9 @@ npm run dev                                # http://localhost:5273
   审计查询 `GET /api/audit`。详见 `backend/lab/security.py`。
 - **白色主题**：前端主色调已从深色改为白色卡片式（GitHub 低对比中性色 + 语义色）。
   色板唯一来源是 `styles.css` 的 `:root` 变量 + `useECharts.ts` 的 `theme`/`palette`。
+- **可拖动缩放布局**：每个页面右上角有「自定义布局」开关。普通浏览下卡片是普通文档流
+  （表格可选中、图表可 hover、文字可选中）；进入编辑模式后，卡片标题可拖动换位、右下角
+  手柄改高度、每张卡可「整行/半宽」切换宽度、可折叠，全部按 `route.path` 存 localStorage
+  （`wrl.workspace.v1.<path>`），「恢复默认」一键回到模板序。键盘也可操作（←→ 换位、
+  ↑↓ 改高、Enter 折叠）。实现见 `frontend/src/workspaceLayout.ts` 与
+  `frontend/src/components/WorkspacePanel.vue`。

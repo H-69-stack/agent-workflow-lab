@@ -79,8 +79,17 @@ const ensureTheme = (): void => {
 /**
  * @param option   Reactive option object; a deep watch re-applies it.
  * @param height   Pixels. Callers pick from --chart-h-1/2/3 (240 / 300 / 340).
+ * @param active   Optional visibility gate.  When a chart lives inside a ``v-show`` tab,
+ *                 pass a ref that is true only while its tab is shown; the chart is then
+ *                 initialised lazily on first reveal and disposed when hidden, instead of
+ *                 all nine panels initing and calling ``setOption`` at mount when only one
+ *                 is visible.  Omit to keep the previous always-on behaviour.
  */
-export function useECharts(option: Ref<EChartsCoreOption | null>, height = 300) {
+export function useECharts(
+  option: Ref<EChartsCoreOption | null>,
+  height = 300,
+  active?: Ref<boolean>,
+) {
   const host = ref<HTMLElement | null>(null)
   let chart: ECharts | null = null
   let observer: ResizeObserver | null = null
@@ -99,19 +108,22 @@ export function useECharts(option: Ref<EChartsCoreOption | null>, height = 300) 
     chart.setOption(option.value, true)
   }
 
+  const shouldMount = () => !!host.value && (active === undefined || active.value)
+
+  // Re-evaluate on either the host element arriving/leaving or the visibility gate flipping.
   watch(
-    host,
-    (element) => {
-      if (!element) {
+    () => [host.value, active?.value] as const,
+    () => {
+      if (!shouldMount()) {
         disposeChart()
         return
       }
       if (chart) return
       ensureTheme()
-      chart = echarts.init(element, THEME_NAME, { renderer: 'canvas' })
-      element.style.height = `${height}px`
+      chart = echarts.init(host.value!, THEME_NAME, { renderer: 'canvas' })
+      host.value!.style.height = `${height}px`
       observer = new ResizeObserver(() => chart?.resize())
-      observer.observe(element)
+      observer.observe(host.value!)
       render()
     },
     { immediate: true, flush: 'post' },

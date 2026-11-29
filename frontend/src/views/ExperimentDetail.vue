@@ -24,6 +24,7 @@ import {
 } from '../api'
 import { useECharts } from '../useECharts'
 import EventTimeline from '../components/EventTimeline.vue'
+import WorkspacePanel from '../components/WorkspacePanel.vue'
 import { C, heatColor, heatTextColor, palette } from '../tokens'
 import {
   absTime,
@@ -193,6 +194,13 @@ const tabs = computed<{ key: string; label: string }[]>(() => {
 
 const isView = (key: string) => view.value === key
 
+/**
+ * A reactive visibility gate for the chart in a given tab.  `useECharts` inits lazily on
+ * first reveal and disposes when the tab hides, so the 9 charts no longer all init and
+ * setOption at mount when only one tab is visible.
+ */
+const activeView = (key: string) => computed(() => isView(key))
+
 watch(
   tabs,
   (list) => {
@@ -291,7 +299,7 @@ const rhoOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: rhoHost, resize: resizeRho } = useECharts(rhoOption, 300)
+const { host: rhoHost, resize: resizeRho } = useECharts(rhoOption, 300, activeView('ladder'))
 
 // ---- 2. pairwise flip matrix ---------------------------------------------------------
 
@@ -363,7 +371,7 @@ const matrixOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: matrixHost, resize: resizeMatrix } = useECharts(matrixOption, 340)
+const { host: matrixHost, resize: resizeMatrix } = useECharts(matrixOption, 340, activeView('ladder'))
 
 // ---- 3. cost vs accuracy -------------------------------------------------------------
 
@@ -426,7 +434,7 @@ const costOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: costHost, resize: resizeCost } = useECharts(costOption, 300)
+const { host: costHost, resize: resizeCost } = useECharts(costOption, 300, activeView('cost'))
 
 // ---- 4. per-task utility ------------------------------------------------------------
 
@@ -447,11 +455,14 @@ const perTaskOption = computed<EChartsCoreOption | null>(() => {
     series: [
       {
         type: 'boxplot',
-        // Quartiles computed here rather than via echarts' prepareBoxplotData: an empty
-        // level then renders as a flat line instead of throwing at runtime.
+        // Quartiles computed here rather than via echarts' prepareBoxplotData.  A level
+        // with no observations must render as *nothing* — an empty array is the boxplot
+        // series' native "missing" value and leaves a gap at that category.  Returning
+        // [0, 0, 0, 0, 0] instead fabricates a bucket of all-zero utilities: it draws a
+        // flat line at 0 and reads as "that level scored 0" when in fact it was never run.
         data: byLevel.map((values) => {
           const sorted = [...values].sort((a, b) => a - b)
-          if (!sorted.length) return [0, 0, 0, 0, 0]
+          if (!sorted.length) return []
           const quantile = (p: number) => {
             const index = (sorted.length - 1) * p
             const low = Math.floor(index)
@@ -467,7 +478,7 @@ const perTaskOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: perTaskHost, resize: resizePerTask } = useECharts(perTaskOption, 300)
+const { host: perTaskHost, resize: resizePerTask } = useECharts(perTaskOption, 300, activeView('cost'))
 
 // ---- 5. event types ------------------------------------------------------------------
 
@@ -508,7 +519,7 @@ const timelineOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: timelineHost, resize: resizeTimeline } = useECharts(timelineOption, 340)
+const { host: timelineHost, resize: resizeTimeline } = useECharts(timelineOption, 340, activeView('events'))
 
 // ---- 6. search: arm comparison, learning curve, posteriors, credits -------------------
 
@@ -600,7 +611,7 @@ const armOption = computed<EChartsCoreOption | null>(() => {
 
 // Fixed height rather than one derived from the arm count: the height is read once at setup,
 // when the report has not loaded yet, so a computed height would always be the empty-case one.
-const { host: armHost, resize: resizeArm } = useECharts(armOption, 240)
+const { host: armHost, resize: resizeArm } = useECharts(armOption, 240, activeView('arms'))
 
 const curveOption = computed<EChartsCoreOption | null>(() => {
   const curve = searchRounds.value?.learning_curve
@@ -659,7 +670,7 @@ const curveOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: curveHost, resize: resizeCurve } = useECharts(curveOption, 300)
+const { host: curveHost, resize: resizeCurve } = useECharts(curveOption, 300, activeView('rounds'))
 
 const currentResult = computed(() =>
   (searchReport.value?.results ?? []).find(
@@ -718,7 +729,7 @@ const posteriorOption = computed<EChartsCoreOption | null>(() => {
   }
 })
 
-const { host: posteriorHost, resize: resizePosterior } = useECharts(posteriorOption, 340)
+const { host: posteriorHost, resize: resizePosterior } = useECharts(posteriorOption, 340, activeView('rounds'))
 
 const creditOption = computed<EChartsCoreOption | null>(() => {
   const rows = currentResult.value?.component_credits
@@ -786,7 +797,7 @@ function creditLabel(component: string) {
   return `${params} ${skill}`
 }
 
-const { host: creditHost, resize: resizeCredit } = useECharts(creditOption, 340)
+const { host: creditHost, resize: resizeCredit } = useECharts(creditOption, 340, activeView('credit'))
 
 const resizeAll = () => {
   resizeRho()
@@ -1007,23 +1018,23 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       <!-- fidelity 1: ladder + flip matrix -->
       <section v-if="fidelity" v-show="isView('ladder')" class="section" role="tabpanel">
         <div class="panel-grid two">
-          <div class="card chart-card">
-            <div class="card-head">
+          <WorkspacePanel panel-id="detail-rho" title="rho 与翻转率">
+            <template #head>
               <h2 class="chart-title">rho 与翻转率</h2>
               <span class="caption">柱=rho(utility)，折线=逐任务 label 翻转率</span>
-            </div>
+            </template>
             <div ref="rhoHost" class="chart" role="img" aria-label="各档与全保真的排序相关 rho 与逐任务 label 翻转率"></div>
             <div class="chart-foot note">
               F 闸门要求 <em>rho≥0.8 且 CR≤0.25</em>。rho 为负意味着降低保真后排序<em>反转</em>，
               也就是“更便宜反而看起来更好”。
             </div>
-          </div>
+          </WorkspacePanel>
 
-          <div class="card chart-card">
-            <div class="card-head">
+          <WorkspacePanel panel-id="detail-matrix" title="两两翻转矩阵">
+            <template #head>
               <h2 class="chart-title">两两翻转矩阵</h2>
               <span class="caption">行档 → 列档：预测标签发生变化的任务占比</span>
-            </div>
+            </template>
             <div
               ref="matrixHost"
               class="chart"
@@ -1034,14 +1045,14 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               对角线必然为 0。F4↔F5 全 0 表示“缩短时间窗”与“全保真”给出<em>完全相同</em>的判定；
               F0↔F4 的高值则是同等成本下选错削减轴的真实代价。
             </div>
-          </div>
+          </WorkspacePanel>
         </div>
 
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-rungs" title="逐档明细">
+          <template #head>
             <h2 class="chart-title">逐档明细</h2>
             <span class="caption">成本与秩故意不单调：{{ ladderNote }}</span>
-          </div>
+          </template>
           <div class="scroll-x table-viewport">
             <table class="table-compact">
               <caption>{{ count(fidelity.rungs.length) }} 行</caption>
@@ -1085,16 +1096,16 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- fidelity 2: cost vs accuracy, then the distribution behind the mean -->
       <section v-if="fidelity" v-show="isView('cost')" class="section" role="tabpanel">
-        <div class="card chart-card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-cost" title="省下的成本有没有买走准确率">
+          <template #head>
             <h2 class="chart-title">省下的成本有没有买走准确率</h2>
             <span class="caption">每个点是一个档位；同成本两点的高度差＝削减哪根轴的价值</span>
-          </div>
+          </template>
           <div
             ref="costHost"
             class="chart"
@@ -1105,28 +1116,28 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
             F4 与 F0/F2 成本相同（0.25×），差别只在<em>削减哪根轴</em>：缩短时间窗几乎无损，
             降采样跨越 Hilbert 解调则毁掉故障谱线。
           </div>
-        </div>
+        </WorkspacePanel>
 
-        <div class="card chart-card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-pertask" title="均值之外：逐任务 utility 分布">
+          <template #head>
             <h2 class="chart-title">均值之外：逐任务 utility 分布</h2>
             <span class="caption">箱线：每档在全部任务上的 utility 分布</span>
-          </div>
+          </template>
           <div ref="perTaskHost" class="chart" role="img" aria-label="各档在所有任务上的 utility 箱线分布"></div>
           <div class="chart-foot note">
             看分布而不是只均值：utility 的均值会被 <em>fs / 频带</em> 这类“我们故意喂了差数据”的合同检查抬高，
             只看均值会得出“降保真几乎无损”的错误结论。
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- fidelity 3: per-task audit -->
       <section v-if="fidelity" v-show="isView('tasks')" class="section" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-tasks" title="逐任务判定">
+          <template #head>
             <h2 class="chart-title">逐任务判定</h2>
             <span class="caption">单元格是 label 检查的判定：通过 / 失败 / 阻塞 / 未判定</span>
-          </div>
+          </template>
           <div class="scroll-x table-viewport">
             <table class="table-compact">
               <caption>{{ count(taskRows.length) }} 行</caption>
@@ -1148,41 +1159,41 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- fidelity 4: event timeline -->
       <section v-if="fidelity" v-show="isView('events')" class="section" role="tabpanel">
-        <div class="card chart-card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-timeline" title="事件类型分布">
+          <template #head>
             <h2 class="chart-title">事件类型分布</h2>
             <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
-          </div>
+          </template>
           <div ref="timelineHost" class="chart" role="img" aria-label="按事件类型计数，红=失败、绿=完成、蓝=其他"></div>
           <div class="chart-foot note">若几乎全是 blocked，问题在量具不在工作流。</div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- search 1: four-arm comparison -->
       <section v-if="searchReport" v-show="isView('arms')" class="section" role="tabpanel">
-        <div class="card chart-card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-arms" title="四臂对比">
+          <template #head>
             <h2 class="chart-title">
               {{ isComparison ? '谁先拿到可验证正确结论' : '本次臂：首次可验证正确之前的成本' }}
             </h2>
             <span class="caption">横轴=首次命中前的花费，越短越快；`未命中` 不代表更便宜</span>
-          </div>
+          </template>
           <div ref="armHost" class="chart" role="img" aria-label="各臂首次命中成本对比，未命中的臂标注未命中"></div>
           <div class="chart-foot note">{{ searchReport.comparison?.note }}</div>
-        </div>
+        </WorkspacePanel>
 
         <!-- A single-arm run has nothing to pair against; showing an empty table with headers
              reads as "no data yet" when the truth is "this run never had a comparison". -->
-        <div v-if="isComparison" class="card">
-          <div class="card-head">
+        <WorkspacePanel v-if="isComparison" panel-id="detail-paired" title="配对差值 vs anchored_sct">
+          <template #head>
             <h2 class="chart-title">配对差值 vs anchored_sct</h2>
             <span class="caption">只在双方都命中的任务上配对；负值表示对方更省</span>
-          </div>
+          </template>
           <div class="scroll-x">
             <table>
               <caption>{{ count(pairedRows.length) }} 行</caption>
@@ -1220,16 +1231,16 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- search 2: per-round detail -->
       <section v-if="searchReport" v-show="isView('rounds')" class="section" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-rounds" title="逐轮明细">
+          <template #head>
             <h2 class="chart-title">逐轮明细</h2>
             <span class="caption">选一个 (任务, 臂) 看它每一轮买了什么、相信什么</span>
-          </div>
+          </template>
 
           <div class="row" style="margin-bottom: 10px">
             <label class="field">
@@ -1320,42 +1331,42 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- search 3: component credit -->
       <section v-if="searchReport" v-show="isView('credit')" class="section" role="tabpanel">
-        <div class="card chart-card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-credit" title="信用被谁拿走">
+          <template #head>
             <h2 class="chart-title">信用被谁拿走（前 {{ CREDIT_TOP }}）</h2>
             <span class="caption">灰=共享前缀（几乎所有候选都有），紫=真正有区分力的组件</span>
-          </div>
+          </template>
           <div ref="creditHost" class="chart" role="img" aria-label="组件信用排序，共享前缀为灰色、有区分力的组件为紫色"></div>
           <div class="chart-foot note">
             这条图是本研究最重要的负结果所在：共享前缀拿到了大部分信用，而决定诊断答案的
             包络带宽只分到很小一份。信用单元必须包含改变输出的参数，否则锚定会奖励“所有候选都一样”的部分。
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- search 4: events -->
       <section v-if="searchReport" v-show="isView('events')" class="section" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-search-events" title="事件时间线">
+          <template #head>
             <h2 class="chart-title">事件时间线</h2>
             <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
-          </div>
+          </template>
           <EventTimeline :events="events" />
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- instrument 1: verdicts -->
       <section v-if="instrument" v-show="isView('verdict')" class="section" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-verdict" title="逐任务判定（M 通道）">
+          <template #head>
             <h2 class="chart-title">逐任务判定（M 通道）</h2>
             <span class="caption">全部任务跑同一候选、全保真：这是在量尺子，不是在比工作流</span>
-          </div>
+          </template>
           <div class="scroll-x table-viewport">
             <table>
               <caption>{{ count(instrumentRows.length) }} 行</caption>
@@ -1383,18 +1394,18 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
               </tbody>
             </table>
           </div>
-        </div>
+        </WorkspacePanel>
       </section>
 
       <!-- instrument 2: events -->
       <section v-if="instrument" v-show="isView('events')" class="section" role="tabpanel">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="detail-instrument-events" title="事件时间线">
+          <template #head>
             <h2 class="chart-title">事件时间线</h2>
             <span class="caption">{{ count(events.length) }} 个事件，全部落库、刷新可重放</span>
-          </div>
+          </template>
           <EventTimeline :events="events" />
-        </div>
+        </WorkspacePanel>
       </section>
     </div>
   </div>

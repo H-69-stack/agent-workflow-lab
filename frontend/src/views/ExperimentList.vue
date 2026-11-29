@@ -15,6 +15,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, ApiError, streamEvents, type ExperimentRow, type LadderRung, type TaskRow } from '../api'
 import { absTime, count, cost, int, isoTitle, pct } from '../format'
+import WorkspacePanel from '../components/WorkspacePanel.vue'
 
 const router = useRouter()
 
@@ -109,6 +110,27 @@ watch(kind, (next) => {
   if (!name.value || AUTO_NAMES.includes(name.value)) name.value = defaultName(next)
 })
 
+/**
+ * Arrow keys move selection within a radiogroup, the way a native `<input type="radio">`
+ * group behaves.  Buttons carry `role="radio"` + `aria-checked` (see template), and this
+ * handler gives them the roving selection a screen-reader user expects from a radiogroup.
+ */
+const radioStep = <K extends string>(
+  event: KeyboardEvent,
+  options: { key: K }[],
+  current: K,
+  set: (key: K) => void,
+) => {
+  const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight'
+  const backward = event.key === 'ArrowUp' || event.key === 'ArrowLeft'
+  if (!forward && !backward) return
+  event.preventDefault()
+  const index = options.findIndex((o) => o.key === current)
+  if (index < 0) return
+  const delta = forward ? 1 : -1
+  set(options[(index + delta + options.length) % options.length].key)
+}
+
 const toggleLevel = (id: string) => {
   if (id === referenceLevel.value) return // the baseline is not optional
   selectedLevels.value = selectedLevels.value.includes(id)
@@ -133,7 +155,12 @@ const willRun = computed(() => {
   if (kind.value === 'search') {
     const taskCount = searchTask.value ? 1 : taskLimitClamped.value
     const arms = compareArms.value ? ARMS.length : 1
-    return { tasks: taskCount, rungs: arms, total: taskCount * arms, unit: '臂' }
+    // A search run does NOT execute `tasks × arms` real executions.  It runs a one-off
+    // calibration per task, then buys candidates round by round on a shared budget; the arm
+    // count is how many *independent policy instances* are compared, not a multiplier on
+    // real executions.  Calling this "次真实执行" would overstate the cost by an order of
+    // magnitude, so the measure is "任务×臂组合" (policy × task combinations compared).
+    return { tasks: taskCount, rungs: arms, total: taskCount * arms, unit: '臂', measure: '个任务×臂组合' }
   }
   if (kind.value === 'fidelity') {
     return {
@@ -141,9 +168,10 @@ const willRun = computed(() => {
       rungs: selectedLevels.value.length,
       total: taskLimitClamped.value * selectedLevels.value.length,
       unit: '档位',
+      measure: '次真实执行',
     }
   }
-  return { tasks: taskLimitClamped.value, rungs: 1, total: taskLimitClamped.value, unit: '档位' }
+  return { tasks: taskLimitClamped.value, rungs: 1, total: taskLimitClamped.value, unit: '档位', measure: '次真实执行' }
 })
 
 const canStart = computed(
@@ -244,7 +272,7 @@ const statusClass = (status: string) =>
 </script>
 
 <template>
-  <div class="page">
+  
     <header class="page-head">
       <div class="page-head-main">
         <div>
@@ -269,23 +297,25 @@ const statusClass = (status: string) =>
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-head">
+    <WorkspacePanel panel-id="list-new" title="新建实验">
+      <template #head>
         <h2>新建实验</h2>
         <span class="caption">M / F / S/A 通道 · 真实执行，无 mock</span>
-      </div>
+      </template>
 
       <!-- channel: mutually exclusive, so segmented — and never a primary button, because
            "which channel am I in" is state, not the page's one action -->
-      <div class="segmented" role="group" aria-label="通道">
+      <div class="segmented" role="radiogroup" aria-label="通道">
         <button
           v-for="channel in CHANNELS"
           :key="channel.key"
           type="button"
+          role="radio"
           class="segmented__item"
           :class="{ 'is-selected': kind === channel.key }"
-          :aria-pressed="kind === channel.key"
+          :aria-checked="kind === channel.key"
           @click="kind = channel.key"
+          @keydown="radioStep($event, CHANNELS, kind, (k) => (kind = k))"
         >
           {{ channel.label }}
         </button>
@@ -337,17 +367,19 @@ const statusClass = (status: string) =>
         <div class="form-hint-live">
           算法：{{ compareArms ? '四臂全跑（此处选择被忽略）' : ARMS.find((a) => a.key === algorithm)?.hint }}
         </div>
-        <div class="segmented" role="group" aria-label="算法臂">
+        <div class="segmented" role="radiogroup" aria-label="算法臂">
           <button
             v-for="arm in ARMS"
             :key="arm.key"
             type="button"
+            role="radio"
             class="segmented__item"
             :class="{ 'is-selected': algorithm === arm.key }"
-            :aria-pressed="algorithm === arm.key"
+            :aria-checked="algorithm === arm.key"
             :disabled="compareArms"
             :title="arm.hint"
             @click="algorithm = arm.key"
+            @keydown="radioStep($event, ARMS, algorithm, (k) => (algorithm = k))"
           >
             {{ arm.label }}
           </button>
@@ -411,7 +443,7 @@ const statusClass = (status: string) =>
       <!-- what this will cost, before it is spent -->
       <div class="form-hint-live" style="margin-top: 10px">
         将执行 <b>{{ int(willRun.tasks) }}</b> 个任务 × <b>{{ int(willRun.rungs) }}</b> {{ willRun.unit }} =
-        <b>{{ int(willRun.total) }}</b> 次真实执行
+        <b>{{ int(willRun.total) }}</b> {{ willRun.measure }}
         <template v-if="kind === 'search'">（另加每任务一次的阶梯标定，不计入预算）</template>
         <template v-else-if="willRun.tasks >= (labelledCount || 999)">
           · 已用满带 label 的任务数
@@ -432,26 +464,33 @@ const statusClass = (status: string) =>
         </div>
         <!-- multi-select: toggle-tile; the reference rung is locked, not greyed out -->
         <div class="row">
-          <button
+          <!-- Real checkboxes: the tile is a <label> for an sr-only input, so the toggle
+               is a native form control (keyboard, screen reader, form reset) while the
+               drawn checkmark stays the visual indicator.  The reference rung's input is
+               disabled — always included, never un-checkable. -->
+          <label
             v-for="rung in ladder"
             :key="rung.level_id"
-            type="button"
             class="toggle-tile"
             :class="{
               'is-selected': selectedLevels.includes(rung.level_id),
               locked: rung.level_id === referenceLevel,
             }"
-            :disabled="rung.level_id === referenceLevel"
-            :aria-pressed="selectedLevels.includes(rung.level_id)"
             :title="`${rung.description}（成本 ${rung.estimated_cost}×）`"
-            @click="toggleLevel(rung.level_id)"
           >
+            <input
+              type="checkbox"
+              class="sr-only"
+              :checked="selectedLevels.includes(rung.level_id)"
+              :disabled="rung.level_id === referenceLevel"
+              @change="toggleLevel(rung.level_id)"
+            />
             <span class="toggle-tile__title">
               {{ rung.level_id }}
               <span class="tag tag--sm">{{ rung.operator }} · {{ cost(rung.estimated_cost) }}</span>
               <span v-if="rung.level_id === referenceLevel" class="badge badge--sm ref">参考</span>
             </span>
-          </button>
+          </label>
         </div>
       </div>
 
@@ -464,13 +503,13 @@ const statusClass = (status: string) =>
         进行中：{{ int(progress.done) }}<span v-if="progress.total"> / {{ int(progress.total) }}</span> ·
         <span class="mono">{{ progress.note }}</span>
       </div>
-    </div>
+    </WorkspacePanel>
 
-    <div class="card">
-      <div class="card-head">
+    <WorkspacePanel panel-id="list-records" title="实验记录">
+      <template #head>
         <h2>实验记录</h2>
         <span class="caption">{{ count(experiments.length) }} 条</span>
-      </div>
+      </template>
 
       <div v-if="loading && !experiments.length" class="sk sk--table"></div>
 
@@ -532,6 +571,5 @@ const statusClass = (status: string) =>
           </tbody>
         </table>
       </div>
-    </div>
-  </div>
+    </WorkspacePanel>
 </template>

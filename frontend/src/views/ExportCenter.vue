@@ -17,6 +17,7 @@ import {
   type TaskRow,
 } from '../api'
 import { absTime, count, int, isoTitle } from '../format'
+import WorkspacePanel from '../components/WorkspacePanel.vue'
 
 const tasks = ref<TaskRow[]>([])
 const taskId = ref('')
@@ -98,7 +99,7 @@ const severityClass = (severity: string) =>
 </script>
 
 <template>
-  <div class="page">
+  
     <header class="page-head">
       <div class="page-head-main">
         <div>
@@ -116,11 +117,11 @@ const severityClass = (severity: string) =>
       <div class="alert__body">{{ failure }}</div>
     </div>
 
-    <div class="card">
-      <div class="card-head">
+    <WorkspacePanel panel-id="export-generate" title="生成导出件">
+      <template #head>
         <h2>生成导出件</h2>
         <span class="caption">两种 profile 的取舍不同</span>
-      </div>
+      </template>
 
       <div class="row" style="align-items: flex-end">
         <label class="field" style="flex: 1; min-width: 300px">
@@ -167,12 +168,12 @@ const severityClass = (severity: string) =>
         <code>svm_fault_diagnosis</code>（因为它本身就同时做包络与分类），可执行性最好但会丢掉两步之间的保真注入点。
         <em>structural</em>：保留被测图的边与节点语义，无对等技能的能力会被剔除并记入报告。
       </div>
-    </div>
+    </WorkspacePanel>
 
     <!-- report -->
     <template v-if="report && artifact">
-      <div class="card" style="margin-top: 16px">
-        <div class="card-head">
+      <WorkspacePanel panel-id="export-contract" title="契约校验" style="margin-top: 16px">
+        <template #head>
           <h2>
             契约校验
             <span class="badge" :class="report.publishable ? 'pass' : 'fail'" style="margin-left: 8px">
@@ -184,7 +185,7 @@ const severityClass = (severity: string) =>
             <span class="tag tag--num">warning {{ int(report.counts.warning) }}</span>
             <span class="tag tag--num">info {{ int(report.counts.info) }}</span>
           </span>
-        </div>
+        </template>
 
         <div class="note" style="margin-bottom: 10px">
           <em>error</em> 会让主系统拒绝发布；<em>warning</em> 是已被告知的语义漂移，主系统允许带警告发布。
@@ -218,14 +219,14 @@ const severityClass = (severity: string) =>
           <div class="empty-title">没有任何问题。</div>
           <div class="empty-hint">这份导出件与主系统的契约完全一致，可以直接提交。</div>
         </div>
-      </div>
+      </WorkspacePanel>
 
       <div class="panel-grid two" style="margin-top: 16px">
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="export-mapped" title="能力映射">
+          <template #head>
             <h2>能力映射</h2>
             <span class="tag">{{ int(report.mapped.length) }} 条</span>
-          </div>
+          </template>
           <div v-if="report.mapped.length" class="scroll-x">
             <table class="table-compact">
               <caption>{{ count(report.mapped.length) }} 行</caption>
@@ -252,13 +253,13 @@ const severityClass = (severity: string) =>
             <div class="empty-title">没有映射。</div>
             <div class="empty-hint">这个 profile 下没有任何 lab 能力被翻译成主系统技能。</div>
           </div>
-        </div>
+        </WorkspacePanel>
 
-        <div class="card">
-          <div class="card-head">
+        <WorkspacePanel panel-id="export-unmapped" title="无法导出的能力">
+          <template #head>
             <h2>无法导出的能力</h2>
             <span class="tag">{{ int(report.unmapped.length) }} 条</span>
-          </div>
+          </template>
           <div v-if="report.unmapped.length" class="scroll-x">
             <table class="table-compact">
               <caption>{{ count(report.unmapped.length) }} 行 · 这些节点在原图上真实存在，导出后被剔除</caption>
@@ -282,18 +283,19 @@ const severityClass = (severity: string) =>
             <div class="empty-title">全部能力都有对等技能。</div>
             <div class="empty-hint">这个 profile 下没有损失。</div>
           </div>
-        </div>
+        </WorkspacePanel>
       </div>
 
-      <div
+      <WorkspacePanel
         v-if="report.fusions.length || report.dropped_bindings.length"
-        class="card"
+        panel-id="export-fusions"
+        title="融合与丢失的绑定"
         style="margin-top: 16px"
       >
-        <div class="card-head">
+        <template #head>
           <h2>融合与丢失的绑定</h2>
           <span class="caption">这两类损失不会让发布失败，但会改变语义</span>
-        </div>
+        </template>
 
         <div v-if="report.fusions.length" class="scroll-x">
           <table class="table-compact">
@@ -342,16 +344,16 @@ const severityClass = (severity: string) =>
             </tbody>
           </table>
         </div>
-      </div>
+      </WorkspacePanel>
 
-      <div class="card" style="margin-top: 16px">
-        <div class="card-head">
+      <WorkspacePanel panel-id="export-artifact" title="导出件" style="margin-top: 16px">
+        <template #head>
           <h2>导出件</h2>
           <span class="caption">
             <span class="mono">{{ artifact.artifact_id }}</span> ·
             <a :href="downloadUrl(artifact.artifact_id)" download>下载 JSON</a>
           </span>
-        </div>
+        </template>
 
         <div class="tagline" style="margin-bottom: 12px">
           <span class="tag">{{ artifact.workflow?.status }}</span>
@@ -369,15 +371,15 @@ const severityClass = (severity: string) =>
           <summary class="summary-toggle">展开完整 JSON</summary>
           <pre class="code-block" style="max-height: 420px">{{ JSON.stringify(artifact.workflow, null, 2) }}</pre>
         </details>
-      </div>
+      </WorkspacePanel>
     </template>
 
     <!-- stored artifacts -->
-    <div class="card" style="margin-top: 16px">
-      <div class="card-head">
+    <WorkspacePanel panel-id="export-stored" title="已导出的产物" style="margin-top: 16px">
+      <template #head>
         <h2>已导出的产物</h2>
         <span class="caption">{{ count(artifacts.length) }} 个</span>
-      </div>
+      </template>
 
       <div v-if="!artifacts.length" class="empty">
         <div class="empty-title">还没有导出过。</div>
@@ -410,6 +412,5 @@ const severityClass = (severity: string) =>
           </tbody>
         </table>
       </div>
-    </div>
-  </div>
+    </WorkspacePanel>
 </template>

@@ -15,6 +15,7 @@ export interface LabStatus {
   classifiers: Record<string, any>
   fidelity_ladder: LadderRung[]
   registry: Record<string, any>
+  security?: { auth: string; auth_enabled: boolean; token_hint: string | null; cors_origins: string[]; rate_limit_per_minute: number }
   /** Present without `ledger`: the status page must render before any token is spent. */
   llm?: LLMStatus
 }
@@ -308,10 +309,40 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Bearer token for the backend's optional auth gate (`WRL_AUTH_TOKEN`).
+ *
+ * The lab is open by default, but once the server sets a token every `/api/*` request must
+ * send it.  There is no login page — the token is an operator credential pasted once into
+ * this localStorage slot, the same way the server reads it from an env var.  When absent we
+ * send no header, which is exactly right in open mode and produces a clear 401 in token mode.
+ */
+const TOKEN_KEY = 'wrl.auth.token'
+export function getAuthToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+export function setAuthToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    /* storage unavailable is not fatal; the header simply stays absent */
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken()
   const response = await fetch(path, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
   })
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
@@ -322,6 +353,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       }
     } catch {
       /* a non-JSON error body leaves the status line as the message */
+    }
+    if (response.status === 401) {
+      detail = `未授权（401）：后端开启了 token 鉴权但请求没带有效令牌。${detail}`
     }
     throw new ApiError(detail, response.status)
   }
