@@ -114,11 +114,24 @@ workflow-research-lab/
 │   ├── app.py           FastAPI，32 条路由，含 SSE
 │   └── serve.py         启动入口
 ├── frontend/src/        Vue 3 + ECharts 研究界面（5 个视图，白色主题）
+│   ├── styles.css       全部 CSS token（--surface-*、--text-*、--series-* …）与组件类
+│   ├── tokens.ts        canvas 侧唯一允许出现色值字面量的地方（含 :root 的 fallback 副本）
+│   ├── format.ts        数字/时间/事件文案唯一入口（百分比、U+2212、—/n/a/未命中）
+│   └── components/      DagView（手写 SVG）、EventTimeline（分页 200 条）
 ├── backend/tests/       7 个检查脚本（python -m tests.run_all）
 ├── backend/scripts/     3 个复现脚本（空间上限 → 四臂扫描 → 汇总）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
-└── docs/                设计与验证记录、层级架构、S/A 方案、S/A 实测结果
+└── docs/
+    ├── design-system.md 视觉唯一事实来源：色彩/字号/间距/表格/徽章/图表参数
+    ├── ux-spec.md       交互规范：导航、表单、空态、错误、验收清单
+    ├── architecture.md  层级架构与数据分层
+    ├── sa-roadmap.md    S/A 原计划与被否决的两条
+    └── sa-results.md    S/A 实测结果（含两条负结果与机制诊断）
 ```
+
+> 改颜色要改两处：`frontend/src/styles.css` 的 `:root`（权威）与 `frontend/src/tokens.ts`
+> 的 fallback（canvas 读不到 `var()`）。两者不一致不会报错，只会在别人的机器上静默换色，
+> 所以 `tokens.ts` 的文件头写了这条，且验收脚本会逐条比对。
 
 ### 为什么能力层要重实现而不是 import 主系统
 
@@ -377,8 +390,11 @@ npm run dev                                # http://localhost:5273
 结论：
 
 - 222 次真实执行产出与独立探针脚本几乎一致的数字（两套独立代码、同结论）。
-- `npm run build` 通过（`vue-tsc -b && vite build`，636 modules）。
-- 前后端实际起服务，8 个页面/标签页截图验证，**console error 为 0**。
+- `npm run build` 通过（`vue-tsc -b && vite build`）。最大的 chunk 是
+  `ExperimentDetail` 650 kB（echarts 全量），其余视图 12–15 kB、入口 103 kB。
+- 前端按 `docs/design-system.md` 全面重做后，5 个视图 × 全部标签页共 12 张截图
+  （1600×1100 @2x）验证，**console error 为 0**；色值收口验收：除 `tokens.ts` 与
+  `styles.css` 的 `:root` 外，`frontend/src` 里裸十六进制为 **0**。
 - 真实 fidelity 实验 + SSE 逐帧流验证。
 - 导出件在主系统真实 `create()` + `publish()` 通过；9/9 负向用例被拦截。
 - 参考档缺失时实验直接 `RuntimeError`、API 返回 400——没有基线的阶梯不该静默跑完。
