@@ -951,6 +951,39 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </div>
 
       <div v-if="instrument" class="card">
+        <div
+          v-if="instrument.instrument?.verdict"
+          class="alert"
+          :class="instrument.instrument.verdict.passes_m_gate ? 'alert--success' : 'alert--warning'"
+          role="status"
+        >
+          <div class="alert__title">
+            <span
+              class="badge badge--sm"
+              :class="instrument.instrument.verdict.passes_m_gate ? 'pass' : 'fail'"
+            >
+              {{ instrument.instrument.verdict.passes_m_gate ? '通过' : '未通过' }}
+            </span>
+            M 通道闸门
+          </div>
+          <div class="alert__body">
+            <template v-if="instrument.instrument.verdict.passes_m_gate">
+              覆盖率 {{ ratio2(instrument.instrument.coverage) }}、准确率
+              {{ ratio2(instrument.instrument.accuracy) }}，均越过阈值（覆盖率 ≥ 0.8、准确率 ≥ 0.6）。
+              下面的 F / S / A 数字才值得读。
+            </template>
+            <template v-else>
+              <span
+                v-for="reason in instrument.instrument.verdict.reasons"
+                :key="reason"
+                class="subline"
+              >
+                {{ reason }}
+              </span>
+              闸门未通过时，这张页上的任何准确率都不该被引用。
+            </template>
+          </div>
+        </div>
         <div class="metric-row">
           <div class="metric">
             <span class="label">覆盖率 coverage</span>
@@ -958,9 +991,17 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
             <span class="foot">非 blocked 的占比——尺子是否还有读数</span>
           </div>
           <div class="metric">
-            <span class="label">准确率</span>
+            <span class="label">准确率（全部检查项）</span>
             <span class="value">{{ pct(instrument.instrument?.accuracy) }}</span>
-            <span class="foot">label 通道</span>
+            <span class="foot">含频谱合同检查，不只看诊断对错</span>
+          </div>
+          <div class="metric">
+            <span class="label">label 准确率</span>
+            <span class="value">{{ pct(instrument.label?.accuracy) }}</span>
+            <span class="foot">
+              {{ int(instrument.label?.counts?.pass) }} pass /
+              {{ int(instrument.label?.counts?.fail) }} fail · 诊断答案本身
+            </span>
           </div>
           <div class="metric">
             <span class="label">任务数</span>

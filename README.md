@@ -7,6 +7,10 @@
 四条通道 **M（尺子）/ F（保真）/ S（空间）/ A（算法）** 全部打通。S/A 的四臂对比跑过
 17 个任务，拿到一张有区分度的表，也拿到两条必须原样报告的负结果——见 `docs/sa-results.md`。
 
+> **第一次用这个系统，先读 [`docs/usage-guide.md`](docs/usage-guide.md)**：
+> 19 张真实运行截图，逐页讲"点哪里、看到的数是什么意思、哪些坑不要踩"。
+> 本文档讲**为什么这样做**，使用指南讲**具体怎么操作**。
+
 ---
 
 ## 1. 为什么会有这个系统
@@ -124,11 +128,13 @@ workflow-research-lab/
 ├── backend/scripts/     3 个复现脚本（空间上限 → 四臂扫描 → 汇总）
 ├── demo/run_demo.py     一条命令跑通 M+F 并打印结论
 └── docs/
+    ├── usage-guide.md   使用指南：逐页操作 + 19 张真实截图（docs/guide/*.jpg）
     ├── design-system.md 视觉唯一事实来源：色彩/字号/间距/表格/徽章/图表参数
     ├── ux-spec.md       交互规范：导航、表单、空态、错误、验收清单
     ├── architecture.md  层级架构与数据分层
     ├── sa-roadmap.md    S/A 原计划与被否决的两条
-    └── sa-results.md    S/A 实测结果（含两条负结果与机制诊断）
+    ├── sa-results.md    S/A 实测结果（含两条负结果与机制诊断）
+    └── guide/           使用指南引用的 19 张截图（jpg，由真实页面截取）
 ```
 
 > 改颜色要改两处：`frontend/src/styles.css` 的 `:root`（权威）与 `frontend/src/tokens.ts`
@@ -297,6 +303,9 @@ cd frontend
 npm install
 npm run dev                                # http://localhost:5273
 ```
+
+起来之后按 [`docs/usage-guide.md`](docs/usage-guide.md) 走：先看「数据与就绪」页确认
+五道门全绿，再回「实验台」发一次实验。
 
 > Windows 上控制台默认 GBK，demo 的中文标题会乱码：先 `$env:PYTHONIOENCODING="utf-8"`。
 >
