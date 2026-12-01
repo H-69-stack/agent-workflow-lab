@@ -2459,12 +2459,15 @@ pre.code-block {
     gap: var(--sp-3);
   }
 
-  .page-actions {
+  /* Only the page heading stacks its actions full width. The detail bar is a fixed-height
+     flex row (crumb + title + refresh); stretching the actions to 100% there pushes the
+     refresh button past the right edge and gives the whole document a horizontal scrollbar. */
+  .page-head .page-actions {
     width: 100%;
   }
 
-  .page-actions > button,
-  .page-actions > .btn {
+  .page-head .page-actions > button,
+  .page-head .page-actions > .btn {
     flex: 1 1 auto;
     height: 44px;
   }

@@ -50,7 +50,15 @@ const style = () => [workspace.styleFor(props.panelId), props.wide ? { gridColum
         <slot name="head" />
       </div>
       <span v-if="workspace.editing.value" class="workspace-panel__controls">
-        <button type="button" class="ghost" :aria-pressed="state().wide" @click.stop="workspace.toggleWide(panelId)">
+        <!-- Only offered inside a grid/flex parent: in a block stack the card is already full
+             width, and a control that visibly does nothing is worse than no control. -->
+        <button
+          v-if="workspace.canWiden(panelId)"
+          type="button"
+          class="ghost"
+          :aria-pressed="state().wide"
+          @click.stop="workspace.toggleWide(panelId)"
+        >
           {{ state().wide ? '半宽' : '整行' }}
         </button>
         <button type="button" class="ghost" :aria-pressed="state().collapsed" @click.stop="workspace.toggleCollapsed(panelId)">

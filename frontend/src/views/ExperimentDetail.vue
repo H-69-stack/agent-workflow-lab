@@ -195,6 +195,36 @@ const tabs = computed<{ key: string; label: string }[]>(() => {
 const isView = (key: string) => view.value === key
 
 /**
+ * ARIA tabs need stable ids so a tab can point at the panel it controls.  The keys are the
+ * same `view` strings used in `?view=`, so a copied URL and a screen-reader announcement
+ * name the same thing.
+ */
+const tabId = (key: string) => `detail-tab-${key}`
+const panelId = (key: string) => `detail-panel-${key}`
+
+/**
+ * Roving tabindex + arrow keys, per the ARIA authoring practices for tabs.  Home/End jump to
+ * the ends.  Selection follows focus here because switching a tab is free (no data fetch) and
+ * the panel is the only thing the user came to read.
+ */
+function onTabKey(event: KeyboardEvent, index: number) {
+  const keys = tabs.value.map((item) => item.key)
+  if (!keys.length) return
+  let next = index
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % keys.length
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + keys.length) % keys.length
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = keys.length - 1
+  else return
+  event.preventDefault()
+  view.value = keys[next]
+  nextTick(() => {
+    const element = document.getElementById(tabId(keys[next]))
+    element?.focus()
+  })
+}
+
+/**
  * A reactive visibility gate for the chart in a given tab.  `useECharts` inits lazily on
  * first reveal and disposes when the tab hides, so the 9 charts no longer all init and
  * setOption at mount when only one tab is visible.
@@ -1042,22 +1072,26 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </div>
 
       <!-- tabs: sticky under the detail bar, generated per channel, no sliding indicator -->
-      <div v-if="tabs.length > 1" class="tabs tabs--sticky" role="tablist">
+      <div v-if="tabs.length > 1" class="tabs tabs--sticky" role="tablist" aria-label="实验详情分节">
         <button
-          v-for="item in tabs"
+          v-for="(item, index) in tabs"
+          :id="tabId(item.key)"
           :key="item.key"
           type="button"
           role="tab"
           :aria-selected="isView(item.key)"
+          :aria-controls="panelId(item.key)"
+          :tabindex="isView(item.key) ? 0 : -1"
           :class="{ active: isView(item.key) }"
           @click="view = item.key"
+          @keydown="onTabKey($event, index)"
         >
           {{ item.label }}
         </button>
       </div>
 
       <!-- fidelity 1: ladder + flip matrix -->
-      <section v-if="fidelity" v-show="isView('ladder')" class="section" role="tabpanel">
+      <section v-if="fidelity" v-show="isView('ladder')" class="section" :id="panelId('ladder')" :aria-labelledby="tabId('ladder')" role="tabpanel" tabindex="0">
         <div class="panel-grid two">
           <WorkspacePanel panel-id="detail-rho" title="rho 与翻转率">
             <template #head>
@@ -1141,7 +1175,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- fidelity 2: cost vs accuracy, then the distribution behind the mean -->
-      <section v-if="fidelity" v-show="isView('cost')" class="section" role="tabpanel">
+      <section v-if="fidelity" v-show="isView('cost')" class="section" :id="panelId('cost')" :aria-labelledby="tabId('cost')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-cost" title="省下的成本有没有买走准确率">
           <template #head>
             <h2 class="chart-title">省下的成本有没有买走准确率</h2>
@@ -1173,7 +1207,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- fidelity 3: per-task audit -->
-      <section v-if="fidelity" v-show="isView('tasks')" class="section" role="tabpanel">
+      <section v-if="fidelity" v-show="isView('tasks')" class="section" :id="panelId('tasks')" :aria-labelledby="tabId('tasks')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-tasks" title="逐任务判定">
           <template #head>
             <h2 class="chart-title">逐任务判定</h2>
@@ -1204,7 +1238,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- fidelity 4: event timeline -->
-      <section v-if="fidelity" v-show="isView('events')" class="section" role="tabpanel">
+      <section v-if="fidelity" v-show="isView('events')" class="section" :id="panelId('events')" :aria-labelledby="tabId('events')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-timeline" title="事件类型分布">
           <template #head>
             <h2 class="chart-title">事件类型分布</h2>
@@ -1216,7 +1250,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- search 1: four-arm comparison -->
-      <section v-if="searchReport" v-show="isView('arms')" class="section" role="tabpanel">
+      <section v-if="searchReport" v-show="isView('arms')" class="section" :id="panelId('arms')" :aria-labelledby="tabId('arms')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-arms" title="四臂对比">
           <template #head>
             <h2 class="chart-title">
@@ -1276,7 +1310,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- search 2: per-round detail -->
-      <section v-if="searchReport" v-show="isView('rounds')" class="section" role="tabpanel">
+      <section v-if="searchReport" v-show="isView('rounds')" class="section" :id="panelId('rounds')" :aria-labelledby="tabId('rounds')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-rounds" title="逐轮明细">
           <template #head>
             <h2 class="chart-title">逐轮明细</h2>
@@ -1376,7 +1410,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- search 3: component credit -->
-      <section v-if="searchReport" v-show="isView('credit')" class="section" role="tabpanel">
+      <section v-if="searchReport" v-show="isView('credit')" class="section" :id="panelId('credit')" :aria-labelledby="tabId('credit')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-credit" title="信用被谁拿走">
           <template #head>
             <h2 class="chart-title">信用被谁拿走（前 {{ CREDIT_TOP }}）</h2>
@@ -1391,7 +1425,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- search 4: events -->
-      <section v-if="searchReport" v-show="isView('events')" class="section" role="tabpanel">
+      <section v-if="searchReport" v-show="isView('events')" class="section" :id="panelId('events')" :aria-labelledby="tabId('events')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-search-events" title="事件时间线">
           <template #head>
             <h2 class="chart-title">事件时间线</h2>
@@ -1402,7 +1436,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- instrument 1: verdicts -->
-      <section v-if="instrument" v-show="isView('verdict')" class="section" role="tabpanel">
+      <section v-if="instrument" v-show="isView('verdict')" class="section" :id="panelId('verdict')" :aria-labelledby="tabId('verdict')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-verdict" title="逐任务判定（M 通道）">
           <template #head>
             <h2 class="chart-title">逐任务判定（M 通道）</h2>
@@ -1439,7 +1473,7 @@ const wallSeconds = computed(() => experiment.value?.summary?.wall_seconds as nu
       </section>
 
       <!-- instrument 2: events -->
-      <section v-if="instrument" v-show="isView('events')" class="section" role="tabpanel">
+      <section v-if="instrument" v-show="isView('events')" class="section" :id="panelId('events')" :aria-labelledby="tabId('events')" role="tabpanel" tabindex="0">
         <WorkspacePanel panel-id="detail-instrument-events" title="事件时间线">
           <template #head>
             <h2 class="chart-title">事件时间线</h2>

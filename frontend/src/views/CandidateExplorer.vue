@@ -119,6 +119,34 @@ const depthHistogram = computed(() => {
 // Whether the space is *computationally* diverse, not just structurally.  A space whose
 // candidates all feed the same features to the diagnosis step cannot change the answer no
 // matter which one the search picks, and that fact has to be visible before the search runs.
+/**
+ * Keyboard access to the candidate table.  A clickable <tr> is invisible to a keyboard user;
+ * rows carry a roving tabindex, the arrow keys walk the list, and Enter/Space confirms the
+ * row that focus is already sitting on.
+ */
+function onRowKey(event: KeyboardEvent, index: number) {
+  const rows = candidates.value
+  if (!rows.length) return
+  let next = index
+  if (event.key === 'ArrowDown') next = Math.min(index + 1, rows.length - 1)
+  else if (event.key === 'ArrowUp') next = Math.max(index - 1, 0)
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = rows.length - 1
+  else if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    selected.value = rows[index]
+    return
+  } else {
+    return
+  }
+  event.preventDefault()
+  selected.value = rows[next]
+  requestAnimationFrame(() => {
+    const element = document.querySelectorAll<HTMLElement>('[data-panel-id="candidates-list"] tbody tr')[next]
+    element?.focus()
+  })
+}
+
 const flatness = computed(() => {
   const distinct = Number(stats.value?.distinct_bandwidths ?? 0)
   if (!distinct) return { level: 'unknown' as const, text: '枚举后才知道' }
@@ -238,11 +266,17 @@ const flatness = computed(() => {
             </thead>
             <tbody>
               <tr
-                v-for="candidate in candidates"
+                v-for="(candidate, index) in candidates"
                 :key="candidate.candidate_id"
                 :class="{ 'is-selected': selected?.candidate_id === candidate.candidate_id }"
+                :tabindex="
+                  selected ? (selected.candidate_id === candidate.candidate_id ? 0 : -1) : index === 0 ? 0 : -1
+                "
+                :aria-selected="selected?.candidate_id === candidate.candidate_id"
                 style="cursor: pointer"
                 @click="selected = candidate"
+                @focus="selected = candidate"
+                @keydown="onRowKey($event, index)"
               >
                 <th scope="row" class="cell-id">{{ candidate.candidate_id }}</th>
                 <td class="num">{{ int(candidate.depth) }}</td>

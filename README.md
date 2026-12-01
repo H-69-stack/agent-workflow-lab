@@ -469,10 +469,21 @@ npm run dev                                # http://localhost:5273
   审计（写请求 + 拒绝落 `audit_log`）。默认开放模式，`WRL_AUTH_TOKEN` 填了即收紧。
   审计查询 `GET /api/audit`。详见 `backend/lab/security.py`。
 - **白色主题**：前端主色调已从深色改为白色卡片式（GitHub 低对比中性色 + 语义色）。
-  色板唯一来源是 `styles.css` 的 `:root` 变量 + `useECharts.ts` 的 `theme`/`palette`。
+  色板有两处权威、必须一起改：`styles.css` 的 `:root`（CSS 用）与 `tokens.ts`
+  （canvas/ECharts 读不到 `var()`，所以留一份带 fallback 的镜像）。`useECharts.ts`
+  只负责注册 ECharts 主题，不再自己写色值。
 - **可拖动缩放布局**：每个页面右上角有「自定义布局」开关。普通浏览下卡片是普通文档流
   （表格可选中、图表可 hover、文字可选中）；进入编辑模式后，卡片标题可拖动换位、右下角
-  手柄改高度、每张卡可「整行/半宽」切换宽度、可折叠，全部按 `route.path` 存 localStorage
+  手柄改高度、可折叠，「整行/半宽」只在卡片位于多列网格时才出现（单列堆叠里本来就满宽，
+  一个按下去没变化的控件比没有更糟），全部按 `route.path` 存 localStorage
   （`wrl.workspace.v1.<path>`），「恢复默认」一键回到模板序。键盘也可操作（←→ 换位、
   ↑↓ 改高、Enter 折叠）。实现见 `frontend/src/workspaceLayout.ts` 与
   `frontend/src/components/WorkspacePanel.vue`。
+- **全键盘可操作**：通道/算法臂是漫游 tabindex 的单选组（整组一个 Tab 停靠点，方向键选、
+  焦点跟选中走）；保真档位是真正的 checkbox；详情页分节标签有 `id`/`aria-controls` 且
+  `←→`、`Home/End` 直接换节并同步 `?view=`；候选列表行可用方向键走、`Enter`/`Space` 确认；
+  候选 DAG 聚焦后 `←→` 横向平移。逐条操作表见 `docs/usage-guide.md` §9.1。
+- **换位为什么用 CSS `order` 而不是移动节点**：第一版用 `insertBefore` 交换 DOM，单页看
+  起来对，但它把 Vue 渲染的节点挪出 Vue 管理的位置，离开页面时 Vue 删不掉被搬走的卡片，
+  旧页面的面板会残留到下一个路由上。现在只给已有子节点写 `order`（容器按需提升为一列
+  flex，非面板兄弟节点按相邻面板做锚点），画面重排而节点树不动，卸载保持精确。

@@ -128,7 +128,17 @@ const radioStep = <K extends string>(
   const index = options.findIndex((o) => o.key === current)
   if (index < 0) return
   const delta = forward ? 1 : -1
-  set(options[(index + delta + options.length) % options.length].key)
+  const target = options[(index + delta + options.length) % options.length].key
+  set(target)
+  // Selection and focus travel together in a radio group; without the focus move the
+  // newly checked radio would be `tabindex="-1"` while focus stayed on the old one.
+  requestAnimationFrame(() => {
+    const group = (event.target as HTMLElement | null)?.closest('[role="radiogroup"]')
+    const next = Array.from(group?.querySelectorAll<HTMLElement>('[role="radio"]') ?? []).find(
+      (el) => el.getAttribute('aria-checked') === 'true',
+    )
+    next?.focus()
+  })
 }
 
 const toggleLevel = (id: string) => {
@@ -314,6 +324,7 @@ const statusClass = (status: string) =>
           class="segmented__item"
           :class="{ 'is-selected': kind === channel.key }"
           :aria-checked="kind === channel.key"
+          :tabindex="kind === channel.key ? 0 : -1"
           @click="kind = channel.key"
           @keydown="radioStep($event, CHANNELS, kind, (k) => (kind = k))"
         >
@@ -376,6 +387,7 @@ const statusClass = (status: string) =>
             class="segmented__item"
             :class="{ 'is-selected': algorithm === arm.key }"
             :aria-checked="algorithm === arm.key"
+            :tabindex="algorithm === arm.key ? 0 : -1"
             :disabled="compareArms"
             :title="arm.hint"
             @click="algorithm = arm.key"
